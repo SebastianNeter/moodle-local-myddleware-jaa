@@ -115,3 +115,12 @@ Per-item `warnings` (standard shape), never fails the whole call:
 Note: there is no `instancenotfound` warning. `get_coursemodule_from_id()` already joins the course module row to its `questionnaire` instance row to resolve the cmid, so a resolved course module guarantees the instance row exists — a separate existence check would be dead code.
 
 A response whose user account has since been deleted (`user.deleted = 1`) is still returned (it is a real historical response), but with `username`/`email` empty rather than stale deleted-account data.
+
+## Quiz activities (since 2.5.0)
+
+A quiz cmid returns quiz attempts as responses. A call pages EITHER questionnaires OR quizzes: quiz cmids sent together with questionnaire cmids are skipped with a `mixedmodules` warning.
+
+- **One response per student and quiz: the FIRST finished attempt.** A retry never replaces it, and an attempt still in progress, abandoned or a preview is never returned. `include_incomplete` does not apply.
+- `submitted` is the attempt's `timefinish`, so `time_modified` works as for questionnaires; `complete` is always `true` and `anonymous` always `false`.
+- **Ids are negative**, as in `get_prepost_questions`: `responseid` = −(attempt id), `question_id` = −(bank entry id), `choice_id` = −(answer id). An attempt made on an older version of a question is mapped onto the current version (answers by position, true/false by meaning).
+- One answer row per chosen answer; `value`, `text` and `rank` are `null`.
