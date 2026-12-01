@@ -3585,9 +3585,9 @@ class local_myddleware_external extends external_api {
 
         [$quizsql, $sqlparams] = $DB->get_in_or_equal(array_keys($cmbyquiz), SQL_PARAMS_NAMED, 'qz');
         $where = "qa.quiz $quizsql AND qa.state = :finished AND qa.preview = 0 AND qa.timefinish > :since
-                  AND qa.attempt = (SELECT MIN(first.attempt) FROM {quiz_attempts} first
-                                     WHERE first.quiz = qa.quiz AND first.userid = qa.userid
-                                       AND first.state = :finished2 AND first.preview = 0)";
+                  AND qa.attempt = (SELECT MIN(firstattempt.attempt) FROM {quiz_attempts} firstattempt
+                                     WHERE firstattempt.quiz = qa.quiz AND firstattempt.userid = qa.userid
+                                       AND firstattempt.state = :finished2 AND firstattempt.preview = 0)";
         $sqlparams += ['finished' => 'finished', 'finished2' => 'finished', 'since' => $since];
 
         $total = $DB->count_records_sql("SELECT COUNT(1) FROM {quiz_attempts} qa WHERE $where", $sqlparams);
