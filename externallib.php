@@ -1721,6 +1721,11 @@ class local_myddleware_external extends external_api {
         $context = context_system::instance();
         self::validate_context($context);
 
+        // Unified percentage semantics: when the local_myddleware/percentage_required_only
+        // flag is enabled, only activities ticked as course completion criteria
+        // (criteriatype 4) count towards the percentage. Default keeps legacy counting.
+        $requiredonly = (bool)get_config('local_myddleware', 'percentage_required_only');
+
         // Get the last module completion id for the user/course ids.
         if (!empty($params['userid_courseid'])) {
             $sql = "
@@ -1794,10 +1799,31 @@ class local_myddleware_external extends external_api {
                         $iscomplete = $completion->is_course_complete($selectedcompletion['userid']);
                         $overallstatus = $iscomplete ? 'Complete' : 'Incomplete';
 
+                        $requiredcmidsmap = null;
+                        if ($requiredonly) {
+                            $requiredcmids = $DB->get_fieldset_select(
+                                'course_completion_criteria',
+                                'moduleinstance',
+                                'course = :courseid AND criteriatype = 4',
+                                ['courseid' => $selectedcompletion['courseid']]
+                            );
+                            if (empty($requiredcmids)) {
+                                // No completion criteria configured: skip the record entirely so the
+                                // integration keeps the last synced value instead of writing zeros.
+                                debugging('local_myddleware: course ' . $selectedcompletion['courseid'] .
+                                    ' has no activity completion criteria; completion sync skipped.',
+                                    DEBUG_DEVELOPER);
+                                continue;
+                            }
+                            $requiredcmidsmap = array_flip($requiredcmids);
+                        }
                         // Get all activities with completion tracking.
                         $modinfo = get_fast_modinfo($course, $selectedcompletion['userid']);
 
                         foreach ($modinfo->get_cms() as $cm) {
+                            if ($requiredonly && !isset($requiredcmidsmap[$cm->id])) {
+                                continue;
+                            }
                             // Only count activities that have completion tracking enabled.
                             if ($cm->completion != COMPLETION_TRACKING_NONE) {
                                 $totalactivities++;
@@ -1897,30 +1923,49 @@ class local_myddleware_external extends external_api {
                     PARAM_INT, get_string("param_timemodified", "local_myddleware"), VALUE_DEFAULT, 0),
                 "country_filter" => new external_value(
                     PARAM_TEXT, "Country profile field shortname (e.g. arg, mex, col)", VALUE_REQUIRED),
+                "ws_limit" => new external_value(
+                    PARAM_INT,
+                    "Max rows to return (0 = no limit). Paged backfill draining.",
+                    VALUE_DEFAULT,
+                    0
+                ),
             ]
         );
     }
 
     /**
      * Calculates completion percentage for course completions,
-     * filtered by a user custom profile field (country).
+     * filtered by a GROUP customfield (country) on a group that contains the user in the SAME course as the completion.
+     * Replaces the previous user-profile-field filter so cross-program users do not leak completions across programs.
      * @param int $timemodified
-     * @param string $country_filter
+     * @param string $country_filter Group customfield shortname (e.g. arg, roc, mex, col, per, ury).
      * @return array with completion percentage details
      */
-    public static function get_course_completion_percentage_by_country($timemodified, $country_filter) {
+    public static function get_course_completion_percentage_by_country($timemodified, $country_filter, $ws_limit = 0) {
         global $DB, $CFG;
         require_once($CFG->libdir . "/completionlib.php");
         $returncompletions = [];
 
         $params = self::validate_parameters(
             self::get_course_completion_percentage_by_country_parameters(),
-            ["time_modified" => $timemodified, "country_filter" => $country_filter]
+            ["time_modified" => $timemodified, "country_filter" => $country_filter, "ws_limit" => $ws_limit]
         );
 
         $context = context_system::instance();
         self::validate_context($context);
 
+        // Unified percentage semantics: when the local_myddleware/percentage_required_only
+        // flag is enabled, only activities ticked as course completion criteria
+        // (criteriatype 4 = activity completion) count towards the percentage, matching
+        // get_groups_with_users_progress. Default (flag off/absent) keeps legacy counting.
+        $requiredonly = (bool)get_config("local_myddleware", "percentage_required_only");
+        $requiredcmidsbycourse = [];
+
+        // Filter by group customfield instead of user profile field:
+        // a completion is included only when the user is a member of a group, in the SAME
+        // course as the completion, that has the customfield <country_filter> set to '1'.
+        // This ensures we only sync completions inside the program (e.g. ROC) context,
+        // and not unrelated completions that a multi-program user may have.
         $sql = "
             SELECT
                 cmc.id,
@@ -1935,21 +1980,29 @@ class local_myddleware_external extends external_api {
             FROM {course_modules_completion} cmc
             INNER JOIN {course_modules} cm
                 ON cm.id = cmc.coursemoduleid
-            INNER JOIN {user_info_data} uid
-                ON uid.userid = cmc.userid
-            INNER JOIN {user_info_field} uif
-                ON uif.id = uid.fieldid
             WHERE
                     cmc.timemodified > :timemodified
-                AND uif.shortname = :country_filter
-                AND uid.data = 1
+                AND EXISTS (
+                    SELECT 1
+                    FROM {groups_members} gm
+                    INNER JOIN {groups} g
+                        ON g.id = gm.groupid
+                        AND g.courseid = cm.course
+                    INNER JOIN {customfield_data} cfd
+                        ON cfd.instanceid = g.id
+                    INNER JOIN {customfield_field} cff
+                        ON cff.id = cfd.fieldid
+                    WHERE gm.userid = cmc.userid
+                      AND cff.shortname = :country_filter
+                      AND cfd.value = '1'
+                )
             ORDER BY cmc.timemodified ASC
         ";
         $queryparams = [
             "timemodified" => $params["time_modified"],
             "country_filter" => $params["country_filter"],
         ];
-        $rs = $DB->get_recordset_sql($sql, $queryparams);
+        $rs = $DB->get_recordset_sql($sql, $queryparams, 0, (int)$params["ws_limit"]);
 
         $selectedcompletions = [];
         foreach ($rs as $record) {
@@ -1982,8 +2035,38 @@ class local_myddleware_external extends external_api {
                 if ($completion->is_enabled()) {
                     $iscomplete = $completion->is_course_complete($selectedcompletion["userid"]);
                     $overallstatus = $iscomplete ? "Complete" : "Incomplete";
-                    $modinfo = get_fast_modinfo($course, $selectedcompletion["userid"]);
+                    $requiredcmidsmap = null;
+                    if ($requiredonly) {
+                        $completioncourseid = (int)$selectedcompletion["courseid"];
+                        if (!array_key_exists($completioncourseid, $requiredcmidsbycourse)) {
+                            $requiredcmids = $DB->get_fieldset_select(
+                                "course_completion_criteria",
+                                "moduleinstance",
+                                "course = :courseid AND criteriatype = 4",
+                                ["courseid" => $completioncourseid]
+                            );
+                            $requiredcmidsbycourse[$completioncourseid] =
+                                empty($requiredcmids) ? [] : array_flip($requiredcmids);
+                        }
+                        $requiredcmidsmap = $requiredcmidsbycourse[$completioncourseid];
+                        if (empty($requiredcmidsmap)) {
+                            // No completion criteria configured: skip the record entirely so the
+                            // integration keeps the last synced value instead of writing zeros.
+                            debugging("local_myddleware: course " . $completioncourseid .
+                                " has no activity completion criteria; completion sync skipped.",
+                                DEBUG_DEVELOPER);
+                            continue;
+                        }
+                    }
+                    // Course-generic modinfo (cached once per course, not rebuilt per user): the loop
+                    // counts course-level completion-tracked activities and reads each user's state via
+                    // get_data() with an explicit userid, so per-user modinfo is unused here and far
+                    // slower at scale (per-user availability gets recomputed for every student).
+                    $modinfo = get_fast_modinfo($course);
                     foreach ($modinfo->get_cms() as $cm) {
+                        if ($requiredonly && !isset($requiredcmidsmap[$cm->id])) {
+                            continue;
+                        }
                         if ($cm->completion != COMPLETION_TRACKING_NONE) {
                             $totalactivities++;
                             $completiondata = $completion->get_data($cm, false, $selectedcompletion["userid"]);
@@ -2372,6 +2455,567 @@ class local_myddleware_external extends external_api {
     }
 
     // =========================================================================
+    // Method: get_roc_group_enrolments
+    //
+    // Returns one FLAT row per (userid, courseid) for users that entered a group
+    // flagged with a country custom field = 1 (arg / roc / mex / ury / col / per),
+    // since :time_modified, via self-enrolment only, on users that are active
+    // (not deleted, not suspended).
+    //
+    // The country to filter by is passed as :group_country_filter (required).
+    // This mirrors the pattern of get_course_completion_percentage_by_country
+    // but applied to the GROUP custom field (component='core_group'), not the
+    // user profile field.
+    //
+    // Response shape: flat (every field at top level) so Myddleware's field
+    // mapping UI can map each column 1:1 to the target SF custom object.
+    //
+    // Date reference field for Myddleware: "timemodified" (without underscore),
+    // to match the convention of other JAA methods (get_*_by_date and
+    // get_course_completion_percentage_by_country).
+    //
+    // Dedup for SF upsert: field "external_id" = "<userid>_<courseid>".
+    //
+    // Added by JAA 2026-04-20.
+    // =========================================================================
+
+    /**
+     * Strip Moodle multi-language tags keeping ONLY Spanish content.
+     *
+     * - If the text has no {mlang} tags → returns as-is.
+     * - If it has {mlang es}...{mlang} (including es_AR, es_MX, etc.) → returns
+     *   the Spanish content.
+     * - If it has other mlang tags but no Spanish block → returns empty string
+     *   (máxima rigurosidad: we ship rigorously in Spanish or nothing).
+     *
+     * @param string|null $text raw text possibly containing mlang tags.
+     * @return string Spanish content (trimmed), empty string if rigorously unavailable.
+     */
+    private static function strip_mlang_to_spanish($text) {
+        if ($text === null || $text === "") {
+            return "";
+        }
+        // Cast in case the DB returned int/float.
+        $text = (string)$text;
+        if (strpos($text, "{mlang") === false) {
+            return trim($text);
+        }
+        // Match {mlang es} or {mlang es_XX}...{mlang}. Closing tag is literal "{mlang}".
+        if (preg_match_all('/\{mlang\s+es(?:[_-][a-zA-Z]+)?\s*\}(.*?)\{mlang\s*\}/is', $text, $matches)) {
+            // Concat all Spanish blocks (there can be multiple in rich content).
+            return trim(implode(" ", $matches[1]));
+        }
+        // Tagged but no Spanish block → rigorous: empty.
+        return "";
+    }
+
+    /**
+     * Returns description of method parameters.
+     * @return external_function_parameters.
+     */
+    public static function get_roc_group_enrolments_parameters() {
+        return new external_function_parameters(
+            [
+                "time_modified" => new external_value(
+                    PARAM_INT,
+                    "Unix timestamp. Returns enrolments whose group_members.timeadded >= this value.",
+                    VALUE_DEFAULT,
+                    0
+                ),
+                "group_country_filter" => new external_value(
+                    PARAM_TEXT,
+                    "Group custom field shortname to filter on (arg, roc, mex, ury, col, per). Only groups where this boolean custom field = 1 are returned.",
+                    VALUE_REQUIRED
+                ),
+                "ws_limit" => new external_value(
+                    PARAM_INT,
+                    "Max rows to return (0 = no limit). Paged backfill draining.",
+                    VALUE_DEFAULT,
+                    0
+                ),
+                "skip_completion" => new external_value(
+                    PARAM_INT,
+                    "Skip per-user completion calc (0 = compute, 1 = skip and return 0). Speeds up historical backfill.",
+                    VALUE_DEFAULT,
+                    0
+                ),
+            ]
+        );
+    }
+
+    /**
+     * Returns one flat row per (user, course) for users who were added to a
+     * group whose custom field :group_country_filter equals 1, since
+     * :time_modified, and whose enrolment in that course is of method 'self'.
+     *
+     * Only active, non-deleted, non-suspended users are returned.
+     *
+     * Response shape is FLAT (no nested objects) so Myddleware's field mapping
+     * UI can map each column 1:1 to the target SF custom object.
+     *
+     * @param int    $time_modified         Lower bound on group_members.timeadded (>=).
+     * @param string $group_country_filter  Group custom field shortname (arg/roc/mex/ury/col/per).
+     * @return array
+     */
+    public static function get_roc_group_enrolments($time_modified, $group_country_filter, $ws_limit = 0, $skip_completion = 0) {
+        global $DB, $CFG;
+        require_once($CFG->libdir . "/completionlib.php");
+
+        $params = self::validate_parameters(
+            self::get_roc_group_enrolments_parameters(),
+            [
+                "time_modified"        => $time_modified,
+                "group_country_filter" => $group_country_filter,
+                "ws_limit"             => $ws_limit,
+                "skip_completion"      => $skip_completion,
+            ]
+        );
+
+        $context = context_system::instance();
+        self::validate_context($context);
+        require_capability("moodle/user:viewdetails", $context);
+
+        // The user custom profile field shortnames that JAA exposes as
+        // dedicated columns (user_cf_<shortname>). Matches the rows in
+        // mdl_user_info_field as of 2026-09-23.
+        $usercfshortnames = [
+            "nacimiento",
+            "arg",
+            "genero",
+            "roc",
+            "residencia",
+            "mex",
+            "ury",
+            "col",
+            "per",
+            "sf_contact_id",
+            "telefono",
+        ];
+
+        $sql = "
+            SELECT
+                gm.id AS id,
+                gm.timeadded AS timemodified,
+                gm.userid AS gm_userid,
+                g.courseid AS gm_courseid,
+
+                u.id AS user_id,
+                u.username AS user_username,
+                u.idnumber AS user_idnumber,
+                u.firstname AS user_firstname,
+                u.lastname AS user_lastname,
+                u.email AS user_email,
+                u.phone1 AS user_phone1,
+                u.phone2 AS user_phone2,
+                u.address AS user_address,
+                u.city AS user_city,
+                u.country AS user_country,
+                u.timezone AS user_timezone,
+                u.lang AS user_lang,
+                u.institution AS user_institution,
+                u.department AS user_department,
+                u.description AS user_description,
+                u.firstaccess AS user_firstaccess,
+                u.lastaccess AS user_lastaccess,
+                u.timecreated AS user_timecreated,
+                u.auth AS user_auth,
+                u.confirmed AS user_confirmed,
+
+                c.id AS course_id,
+                c.fullname AS course_fullname,
+                c.shortname AS course_shortname,
+                c.idnumber AS course_idnumber,
+                c.startdate AS course_startdate,
+                c.visible AS course_visible,
+
+                g.id AS group_id,
+                g.name AS group_name,
+                g.idnumber AS group_idnumber,
+                g.description AS group_description,
+                gm.timeadded AS group_joined_at,
+
+                e.enrol AS enrol_method,
+                ue.timecreated AS enrol_timecreated,
+                ue.timestart AS enrol_timestart,
+                ue.timeend AS enrol_timeend,
+
+                ra.roleid AS role_id,
+                rl.shortname AS role_shortname
+
+            FROM {groups_members} gm
+            INNER JOIN {groups} g ON g.id = gm.groupid
+            INNER JOIN {course} c ON c.id = g.courseid
+            INNER JOIN {user} u ON u.id = gm.userid
+            INNER JOIN {user_enrolments} ue ON ue.userid = u.id
+            INNER JOIN {enrol} e ON e.id = ue.enrolid
+                                AND e.courseid = g.courseid
+            LEFT JOIN {context} ctx ON ctx.instanceid = c.id
+                                   AND ctx.contextlevel = 50
+            LEFT JOIN {role_assignments} ra ON ra.userid = u.id
+                                           AND ra.contextid = ctx.id
+            LEFT JOIN {role} rl ON rl.id = ra.roleid
+            INNER JOIN {customfield_data} cfd ON cfd.instanceid = g.id
+            INNER JOIN {customfield_field} cff ON cff.id = cfd.fieldid
+                                              AND cff.shortname = :groupcountryfilter
+            INNER JOIN {customfield_category} cfc ON cfc.id = cff.categoryid
+                                                  AND cfc.component = :cffcomponent
+            WHERE gm.timeadded >= :timemodified
+              AND cfd.intvalue = 1
+              AND ue.status = 0
+              AND u.deleted = 0
+              AND u.suspended = 0
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM {user_info_data} mido
+                  INNER JOIN {user_info_field} midf ON midf.id = mido.fieldid
+                  WHERE mido.userid = u.id
+                    AND midf.shortname = 'myddleware_origin'
+                    AND mido.data = :markerfilter
+              )
+            ORDER BY gm.timeadded ASC, gm.id ASC
+        ";
+
+        // Anti-loop is per-country: exclude only users created by THIS
+        // country's own Myddleware circuit (marker value = country code).
+        // Users created by another country's circuit DO qualify, enabling
+        // cross-org feeds (e.g. ROC ingesting members of ARG-implemented
+        // groups flagged roc=1). Moodle DB API forbids reusing a named
+        // param, hence the duplicated value.
+        $sqlparams = [
+            "timemodified"       => (int)$params["time_modified"],
+            "groupcountryfilter" => $params["group_country_filter"],
+            "markerfilter"       => $params["group_country_filter"],
+            "cffcomponent"       => "core_group",
+        ];
+
+        $rows = $DB->get_records_sql($sql, $sqlparams, 0, (int)$params["ws_limit"]);
+
+        if (empty($rows)) {
+            return [];
+        }
+
+        // Dedupe (user, course) keeping the earliest group_joined_at. Per
+        // business rule a user should not be in more than one ROC group of the
+        // same course, but we guard against it defensively.
+        $byuc = [];
+        foreach ($rows as $r) {
+            $key = $r->user_id . "_" . $r->course_id;
+            if (!isset($byuc[$key]) ||
+                (int)$r->group_joined_at < (int)$byuc[$key]->group_joined_at) {
+                $byuc[$key] = $r;
+            }
+        }
+
+        // Batch-fetch the 10 known custom profile fields for all users in the
+        // result in a single query.
+        $userids = [];
+        foreach ($byuc as $r) {
+            $userids[(int)$r->user_id] = true;
+        }
+        $userids = array_keys($userids);
+
+        $customfieldsbyuser = [];
+        if (!empty($userids)) {
+            list($useridsql, $useridparams) = $DB->get_in_or_equal(
+                $userids, SQL_PARAMS_NAMED, "u");
+            list($fieldidsql, $fieldidparams) = $DB->get_in_or_equal(
+                $usercfshortnames, SQL_PARAMS_NAMED, "sn");
+            $cfsql = "
+                SELECT uid.id, uid.userid, uif.shortname, uid.data
+                FROM {user_info_data} uid
+                INNER JOIN {user_info_field} uif ON uif.id = uid.fieldid
+                WHERE uid.userid $useridsql
+                  AND uif.shortname $fieldidsql
+            ";
+            $cfparams = array_merge($useridparams, $fieldidparams);
+            $cfrecords = $DB->get_records_sql($cfsql, $cfparams);
+            foreach ($cfrecords as $cfr) {
+                $uid = (int)$cfr->userid;
+                $sn = $cfr->shortname;
+                $customfieldsbyuser[$uid][$sn] = $cfr->data;
+            }
+        }
+
+        // Batch-fetch campaign attribution (UTMs) written by the course landing
+        // plugin. One row per landing entry, so a user may have several over
+        // time; rows without any UTM value are ignored and the EARLIEST
+        // remaining row wins, matching the first-touch model (the Salesforce
+        // record is created once, when the member joins the group, and is not
+        // updated afterwards). Keyed by userid_courseid_groupid.
+        $utmbykey = [];
+        if (!empty($userids)) {
+            list($utmuseridsql, $utmuseridparams) = $DB->get_in_or_equal(
+                $userids, SQL_PARAMS_NAMED, "lu");
+            $utmsql = "
+                SELECT la.id, la.userid, la.courseid, la.groupid,
+                       la.utm_source, la.utm_medium, la.utm_campaign
+                FROM {local_course_landing_attr} la
+                WHERE la.userid $utmuseridsql
+                  AND (la.utm_source <> '' OR la.utm_medium <> '' OR la.utm_campaign <> '')
+                ORDER BY la.timecreated ASC, la.id ASC
+            ";
+            try {
+                $utmrecords = $DB->get_records_sql($utmsql, $utmuseridparams);
+                foreach ($utmrecords as $ur) {
+                    $utmkey = (int)$ur->userid . "_" . (int)$ur->courseid . "_" . (int)$ur->groupid;
+                    if (!isset($utmbykey[$utmkey])) {
+                        $utmbykey[$utmkey] = $ur;
+                    }
+                }
+            } catch (Exception $e) {
+                // The landing plugin may be absent: campaign attribution is optional.
+                $utmbykey = [];
+            }
+        }
+
+        // Completion per (user, course) — counts ONLY activities required for
+        // course completion (criteria type 4), same policy as
+        // get_groups_with_users_progress. Cheap here because the by-date SQL
+        // already narrowed the result to newly added members only.
+        $courserecords = [];
+        $completioninfobycourse = [];
+        $requiredcmidsbycourse = [];
+        $completionbyuc = [];
+        // JAA: skip the per-user completion calc during fast historical backfill
+        // (skip_completion=1). The response builder defaults completion to 0; a
+        // separate ROC completion rule syncs the real progress afterwards.
+        if (empty($params["skip_completion"])) {
+        foreach ($byuc as $key => $r) {
+            $cid = (int)$r->course_id;
+            $uid = (int)$r->user_id;
+
+            if (!isset($courserecords[$cid])) {
+                $courserecords[$cid] = $DB->get_record("course", ["id" => $cid]);
+                try {
+                    $completioninfobycourse[$cid] = $courserecords[$cid]
+                        ? new completion_info($courserecords[$cid])
+                        : null;
+                } catch (Exception $e) {
+                    $completioninfobycourse[$cid] = null;
+                }
+                $requiredcmids = $DB->get_fieldset_select(
+                    "course_completion_criteria",
+                    "moduleinstance",
+                    "course = :courseid AND criteriatype = 4",
+                    ["courseid" => $cid]
+                );
+                $requiredcmidsbycourse[$cid] = empty($requiredcmids) ? [] : array_flip($requiredcmids);
+            }
+
+            $percentage = 0;
+            $completed = 0;
+            $total = 0;
+            try {
+                $completioninfo = $completioninfobycourse[$cid];
+                $requiredcmidsmap = $requiredcmidsbycourse[$cid];
+                if ($completioninfo && $completioninfo->is_enabled() && !empty($requiredcmidsmap)) {
+                    $modinfo = get_fast_modinfo($courserecords[$cid], $uid);
+                    foreach ($modinfo->get_cms() as $cm) {
+                        if (!isset($requiredcmidsmap[$cm->id])) {
+                            continue;
+                        }
+                        if ($cm->completion == COMPLETION_TRACKING_NONE) {
+                            continue;
+                        }
+                        $total++;
+                        $completiondata = $completioninfo->get_data($cm, false, $uid);
+                        if ($completiondata->completionstate == COMPLETION_COMPLETE ||
+                            $completiondata->completionstate == COMPLETION_COMPLETE_PASS) {
+                            $completed++;
+                        }
+                    }
+                    if ($total > 0) {
+                        $percentage = round(($completed / $total) * 100, 2);
+                    }
+                }
+            } catch (Exception $e) {
+                // Leave zeros — completion is informational for the staging row.
+                $percentage = 0;
+            }
+            $completionbyuc[$key] = [
+                "percentage" => $percentage,
+                "completed"  => $completed,
+                "total"      => $total,
+            ];
+        }
+        } // JAA: end if (!skip_completion)
+
+        // Build the flat response.
+        $result = [];
+        foreach ($byuc as $key => $r) {
+            $uid = (int)$r->user_id;
+            $cid = (int)$r->course_id;
+
+            $cfvalues = $customfieldsbyuser[$uid] ?? [];
+            $completion = $completionbyuc[$key] ?? ["percentage" => 0, "completed" => 0, "total" => 0];
+            $utm = $utmbykey[$uid . "_" . $cid . "_" . (int)$r->group_id] ?? null;
+
+            $row = [
+                "id"                 => (int)$r->id,
+                "external_id"        => $uid . "_" . $cid,
+                "timemodified"       => (int)$r->timemodified,
+
+                "user_id"            => $uid,
+                "user_username"      => (string)$r->user_username,
+                "user_idnumber"      => (string)($r->user_idnumber ?? ""),
+                "user_firstname"     => (string)$r->user_firstname,
+                "user_lastname"      => (string)$r->user_lastname,
+                "user_email"         => (string)$r->user_email,
+                "user_phone1"        => (string)($r->user_phone1 ?? ""),
+                "user_phone2"        => (string)($r->user_phone2 ?? ""),
+                "user_address"       => (string)($r->user_address ?? ""),
+                "user_city"          => (string)($r->user_city ?? ""),
+                "user_country"       => (string)($r->user_country ?? ""),
+                "user_timezone"      => (string)($r->user_timezone ?? ""),
+                "user_lang"          => (string)($r->user_lang ?? ""),
+                "user_institution"   => (string)($r->user_institution ?? ""),
+                "user_department"    => (string)($r->user_department ?? ""),
+                "user_description"   => self::strip_mlang_to_spanish($r->user_description ?? ""),
+                "user_firstaccess"   => (int)$r->user_firstaccess,
+                "user_lastaccess"    => (int)$r->user_lastaccess,
+                "user_timecreated"   => (int)$r->user_timecreated,
+                "user_auth"          => (string)$r->user_auth,
+                "user_confirmed"     => (int)$r->user_confirmed,
+
+                "course_id"          => $cid,
+                "course_fullname"    => self::strip_mlang_to_spanish($r->course_fullname),
+                "course_shortname"   => (string)$r->course_shortname,
+                "course_idnumber"    => (string)($r->course_idnumber ?? ""),
+                "course_startdate"   => (int)$r->course_startdate,
+                "course_visible"     => (int)$r->course_visible,
+
+                "group_id"           => (int)$r->group_id,
+                "group_name"         => self::strip_mlang_to_spanish($r->group_name),
+                "group_idnumber"     => (string)($r->group_idnumber ?? ""),
+                "group_description"  => self::strip_mlang_to_spanish($r->group_description ?? ""),
+                "group_joined_at"    => (int)$r->group_joined_at,
+
+                "enrol_method"       => (string)$r->enrol_method,
+                "enrol_timecreated"  => (int)$r->enrol_timecreated,
+                "enrol_timestart"    => (int)$r->enrol_timestart,
+                "enrol_timeend"      => (int)$r->enrol_timeend,
+
+                "role_id"            => (int)($r->role_id ?? 0),
+                "role_shortname"     => (string)($r->role_shortname ?? ""),
+
+                "completion_percentage" => $completion["percentage"],
+                "completion_completed"  => (int)$completion["completed"],
+                "completion_total"      => (int)$completion["total"],
+
+                // 10 user custom profile fields, stripped to Spanish.
+                // Any missing field defaults to empty string (never null).
+                "user_cf_nacimiento"    => self::strip_mlang_to_spanish($cfvalues["nacimiento"]    ?? ""),
+                "user_cf_arg"           => self::strip_mlang_to_spanish($cfvalues["arg"]           ?? ""),
+                "user_cf_genero"        => self::strip_mlang_to_spanish($cfvalues["genero"]        ?? ""),
+                "user_cf_roc"           => self::strip_mlang_to_spanish($cfvalues["roc"]           ?? ""),
+                "user_cf_residencia"    => self::strip_mlang_to_spanish($cfvalues["residencia"]    ?? ""),
+                "user_cf_mex"           => self::strip_mlang_to_spanish($cfvalues["mex"]           ?? ""),
+                "user_cf_ury"           => self::strip_mlang_to_spanish($cfvalues["ury"]           ?? ""),
+                "user_cf_col"           => self::strip_mlang_to_spanish($cfvalues["col"]           ?? ""),
+                "user_cf_per"           => self::strip_mlang_to_spanish($cfvalues["per"]           ?? ""),
+                "user_cf_sf_contact_id" => self::strip_mlang_to_spanish($cfvalues["sf_contact_id"] ?? ""),
+                "user_cf_telefono"      => self::strip_mlang_to_spanish($cfvalues["telefono"]      ?? ""),
+
+                // Campaign attribution; empty when the member did not arrive
+                // through a course landing page.
+                "utm_source"            => (string)($utm->utm_source   ?? ""),
+                "utm_medium"            => (string)($utm->utm_medium   ?? ""),
+                "utm_campaign"          => (string)($utm->utm_campaign ?? ""),
+            ];
+
+            $result[] = $row;
+        }
+
+        return $result;
+    }
+
+    /**
+     * Returns description of method result value.
+     * @return external_description.
+     */
+    public static function get_roc_group_enrolments_returns() {
+        return new external_multiple_structure(
+            new external_single_structure([
+                // Row identity + Myddleware metadata
+                "id"                 => new external_value(PARAM_INT,  "groups_members.id — Moodle internal PK (Myddleware row identity)"),
+                "external_id"        => new external_value(PARAM_TEXT, "Composite key '<userid>_<courseid>' — configure as duplicate_check in the Myddleware rule"),
+                "timemodified"       => new external_value(PARAM_INT,  "groups_members.timeadded — used by Myddleware as datereference"),
+
+                // User
+                "user_id"            => new external_value(PARAM_INT,  "Moodle user ID"),
+                "user_username"      => new external_value(PARAM_TEXT, "Username"),
+                "user_idnumber"      => new external_value(PARAM_TEXT, "User external ID (often DNI)", VALUE_OPTIONAL, ""),
+                "user_firstname"    => new external_value(PARAM_TEXT, "First name"),
+                "user_lastname"      => new external_value(PARAM_TEXT, "Last name"),
+                "user_email"         => new external_value(PARAM_TEXT, "Email"),
+                "user_phone1"        => new external_value(PARAM_TEXT, "Primary phone",   VALUE_OPTIONAL, ""),
+                "user_phone2"        => new external_value(PARAM_TEXT, "Secondary phone", VALUE_OPTIONAL, ""),
+                "user_address"       => new external_value(PARAM_TEXT, "Address",         VALUE_OPTIONAL, ""),
+                "user_city"          => new external_value(PARAM_TEXT, "City",            VALUE_OPTIONAL, ""),
+                "user_country"       => new external_value(PARAM_TEXT, "Country code (ISO 3166-1 alpha-2)", VALUE_OPTIONAL, ""),
+                "user_timezone"      => new external_value(PARAM_TEXT, "Timezone",        VALUE_OPTIONAL, ""),
+                "user_lang"          => new external_value(PARAM_TEXT, "UI language",     VALUE_OPTIONAL, ""),
+                "user_institution"   => new external_value(PARAM_TEXT, "Institution",     VALUE_OPTIONAL, ""),
+                "user_department"    => new external_value(PARAM_TEXT, "Department",      VALUE_OPTIONAL, ""),
+                "user_description"   => new external_value(PARAM_RAW,  "Profile bio (stripped to Spanish)", VALUE_OPTIONAL, ""),
+                "user_firstaccess"   => new external_value(PARAM_INT,  "First access timestamp (0 if never)"),
+                "user_lastaccess"    => new external_value(PARAM_INT,  "Last access timestamp (0 if never)"),
+                "user_timecreated"   => new external_value(PARAM_INT,  "User creation timestamp"),
+                "user_auth"          => new external_value(PARAM_TEXT, "Auth method (email=self-registered, manual=admin/api/bulk, oauth2/saml2=SSO)"),
+                "user_confirmed"     => new external_value(PARAM_INT,  "1 confirmed, 0 not"),
+
+                // Course (metadata only)
+                "course_id"          => new external_value(PARAM_INT,  "Course ID"),
+                "course_fullname"    => new external_value(PARAM_TEXT, "Course full name (stripped to Spanish)"),
+                "course_shortname"   => new external_value(PARAM_TEXT, "Course short name"),
+                "course_idnumber"    => new external_value(PARAM_TEXT, "Course external ID", VALUE_OPTIONAL, ""),
+                "course_startdate"   => new external_value(PARAM_INT,  "Course start date timestamp"),
+                "course_visible"     => new external_value(PARAM_INT,  "1 visible, 0 hidden"),
+
+                // Group (metadata only)
+                "group_id"           => new external_value(PARAM_INT,  "Group ID"),
+                "group_name"         => new external_value(PARAM_TEXT, "Group name (stripped to Spanish)"),
+                "group_idnumber"     => new external_value(PARAM_TEXT, "Group external ID (at JAA stores SF Group ID)", VALUE_OPTIONAL, ""),
+                "group_description"  => new external_value(PARAM_RAW,  "Group description (stripped to Spanish)", VALUE_OPTIONAL, ""),
+                "group_joined_at"    => new external_value(PARAM_INT,  "Timestamp when user was added to this group"),
+
+                // Enrolment context (active enrolments only, kept for auditability)
+                "enrol_method"       => new external_value(PARAM_TEXT, "Enrolment method (manual, self, cohort, etc.)"),
+                "enrol_timecreated"  => new external_value(PARAM_INT,  "Enrolment record created timestamp"),
+                "enrol_timestart"    => new external_value(PARAM_INT,  "Enrolment start (0 if no restriction)"),
+                "enrol_timeend"      => new external_value(PARAM_INT,  "Enrolment end (0 if no restriction)"),
+
+                // Role on the course (0/empty when no role assignment found)
+                "role_id"            => new external_value(PARAM_INT,  "Role ID on the course (0 if none)", VALUE_OPTIONAL, 0),
+                "role_shortname"     => new external_value(PARAM_TEXT, "Role shortname (student, teacher, ...)", VALUE_OPTIONAL, ""),
+
+                // Completion snapshot at enrolment detection (required activities only, criteria type 4)
+                "completion_percentage" => new external_value(PARAM_FLOAT, "Completion percentage 0-100 (required activities only)", VALUE_OPTIONAL, 0),
+                "completion_completed"  => new external_value(PARAM_INT,   "Completed required activities count", VALUE_OPTIONAL, 0),
+                "completion_total"      => new external_value(PARAM_INT,   "Total required activities count", VALUE_OPTIONAL, 0),
+
+                // User custom profile fields (hardcoded list of JAA shortnames)
+                "user_cf_nacimiento"    => new external_value(PARAM_RAW,  "Date of birth (Unix timestamp string, or empty)",  VALUE_OPTIONAL, ""),
+                "user_cf_arg"           => new external_value(PARAM_RAW,  "Flag ARG (checkbox: '1' or '0' or '')",            VALUE_OPTIONAL, ""),
+                "user_cf_genero"        => new external_value(PARAM_RAW,  "Gender (menu value, stripped to Spanish)",         VALUE_OPTIONAL, ""),
+                "user_cf_roc"           => new external_value(PARAM_RAW,  "Flag ROC (checkbox)",                              VALUE_OPTIONAL, ""),
+                "user_cf_residencia"    => new external_value(PARAM_RAW,  "Country of residence (menu, stripped to Spanish)", VALUE_OPTIONAL, ""),
+                "user_cf_mex"           => new external_value(PARAM_RAW,  "Flag MEX",                                         VALUE_OPTIONAL, ""),
+                "user_cf_ury"           => new external_value(PARAM_RAW,  "Flag URY",                                         VALUE_OPTIONAL, ""),
+                "user_cf_col"           => new external_value(PARAM_RAW,  "Flag COL",                                         VALUE_OPTIONAL, ""),
+                "user_cf_per"           => new external_value(PARAM_RAW,  "Flag PER",                                         VALUE_OPTIONAL, ""),
+                "user_cf_sf_contact_id" => new external_value(PARAM_RAW,  "Salesforce Contact ID (text)",                     VALUE_OPTIONAL, ""),
+                "user_cf_telefono"      => new external_value(PARAM_RAW,  "Mobile phone (text)",                              VALUE_OPTIONAL, ""),
+
+                // Campaign attribution from the course landing plugin (empty when absent)
+                "utm_source"            => new external_value(PARAM_RAW,  "Campaign source (utm_source)",     VALUE_OPTIONAL, ""),
+                "utm_medium"            => new external_value(PARAM_RAW,  "Campaign medium (utm_medium)",     VALUE_OPTIONAL, ""),
+                "utm_campaign"          => new external_value(PARAM_RAW,  "Campaign name (utm_campaign)",     VALUE_OPTIONAL, ""),
+            ])
+        );
+    }
+
+    // =========================================================================
     // Method: get_groups_with_users_progress
     //
     // Group-centric counterpart of get_courses_with_users_progress.
@@ -2400,6 +3044,12 @@ class local_myddleware_external extends external_api {
                     "List of group IDs to fetch",
                     VALUE_REQUIRED
                 ),
+                "exclude_myddleware_origin" => new external_value(
+                    PARAM_BOOL,
+                    "If true, exclude users whose myddleware_origin custom profile field is set to 'myddleware'",
+                    VALUE_DEFAULT,
+                    false
+                ),
             ]
         );
     }
@@ -2416,22 +3066,26 @@ class local_myddleware_external extends external_api {
      * @param array $groupids Array of Moodle group IDs.
      * @return array
      */
-    public static function get_groups_with_users_progress($groupids) {
+    public static function get_groups_with_users_progress($groupids, $exclude_myddleware_origin = false) {
         global $DB, $CFG;
         require_once($CFG->libdir . "/completionlib.php");
         require_once($CFG->libdir . "/enrollib.php");
 
         $params = self::validate_parameters(
             self::get_groups_with_users_progress_parameters(),
-            ["groupids" => $groupids]
+            [
+                "groupids" => $groupids,
+                "exclude_myddleware_origin" => $exclude_myddleware_origin,
+            ]
         );
 
         $context = context_system::instance();
         self::validate_context($context);
         require_capability("moodle/user:viewdetails", $context);
 
-        // Same 3 custom profile fields as get_courses_with_users_progress.
-        $customfieldshortnames = ["residencia", "genero", "nacimiento"];
+        // Custom profile fields exposed to the Salesforce Group-record button.
+        // "telefono" was added for the Open Access campaign follow-up.
+        $customfieldshortnames = ["residencia", "genero", "nacimiento", "telefono"];
 
         // Resolve the "student" archetype role IDs once.
         $studentroleids = [];
@@ -2455,6 +3109,21 @@ class local_myddleware_external extends external_api {
         $customfieldidtoshortname = [];
         foreach ($customfields as $cf) {
             $customfieldidtoshortname[(int)$cf->id] = $cf->shortname;
+        }
+
+        // Pre-fetch users with myddleware_origin marker if filter requested.
+        // Single query — O(1) per group iteration instead of O(N).
+        $excludedusers = [];
+        if (!empty($params["exclude_myddleware_origin"])) {
+            $exsql = "SELECT uid.userid
+                      FROM {user_info_data} uid
+                      JOIN {user_info_field} uif ON uif.id = uid.fieldid
+                      WHERE uif.shortname = 'myddleware_origin'
+                        AND uid.data = 'myddleware'";
+            $exrecords = $DB->get_records_sql($exsql);
+            foreach ($exrecords as $exr) {
+                $excludedusers[(int)$exr->userid] = true;
+            }
         }
 
         $result = [];
@@ -2548,6 +3217,16 @@ class local_myddleware_external extends external_api {
                 }
             }
 
+            // Filter out users with myddleware_origin marker if requested.
+            // Only active when exclude_myddleware_origin param is true.
+            if (!empty($params["exclude_myddleware_origin"]) && !empty($excludedusers)) {
+                foreach (array_keys($usersbyid) as $uid) {
+                    if (isset($excludedusers[$uid])) {
+                        unset($usersbyid[$uid]);
+                    }
+                }
+            }
+
             if (empty($usersbyid)) {
                 $result[] = $groupbase;
                 continue;
@@ -2573,12 +3252,137 @@ class local_myddleware_external extends external_api {
                 }
             }
 
-            // 4) Completion per user (same pattern as get_courses_with_users_progress)
+            // 3b) Campaign attribution (UTMs) written by the course landing plugin.
+            //     Same semantics as get_roc_group_enrolments so both services report
+            //     identical values for the same member: rows without any UTM value are
+            //     ignored, the EARLIEST remaining row wins (first-touch), and the lookup
+            //     key is userid_courseid_groupid.
+            $utmbykey = [];
+            list($utmuseridsql, $utmuseridparams) = $DB->get_in_or_equal(
+                array_keys($usersbyid), SQL_PARAMS_NAMED, "lu");
+            $utmsql = "
+                SELECT la.id, la.userid, la.courseid, la.groupid,
+                       la.utm_source, la.utm_medium, la.utm_campaign
+                FROM {local_course_landing_attr} la
+                WHERE la.userid $utmuseridsql
+                  AND (la.utm_source <> '' OR la.utm_medium <> '' OR la.utm_campaign <> '')
+                ORDER BY la.timecreated ASC, la.id ASC
+            ";
+            try {
+                $utmrecords = $DB->get_records_sql($utmsql, $utmuseridparams);
+                foreach ($utmrecords as $ur) {
+                    $utmkey = (int)$ur->userid . "_" . (int)$ur->courseid . "_" . (int)$ur->groupid;
+                    if (!isset($utmbykey[$utmkey])) {
+                        $utmbykey[$utmkey] = $ur;
+                    }
+                }
+            } catch (Exception $e) {
+                // The landing plugin may be absent: campaign attribution is optional.
+                $utmbykey = [];
+            }
+
+            // 4) Completion per user — counts ONLY activities required for course completion
+            //    (criteria type 4 = activity completion criterion). Activities outside the
+            //    course_completion_criteria are ignored for the percentage. See API doc
+            //    for the rationale.
             $completioninfo = null;
             try {
                 $completioninfo = new completion_info($course);
             } catch (Exception $e) {
                 $completioninfo = null;
+            }
+
+            // Pre-fetch required activities for this course (criteriatype=4). One query per course.
+            $requiredcmidsmap = [];
+            $requiredactivitieserror = "";
+            try {
+                $requiredcmids = $DB->get_fieldset_select(
+                    "course_completion_criteria",
+                    "moduleinstance",
+                    "course = :courseid AND criteriatype = 4",
+                    ["courseid" => $course->id]
+                );
+                if (empty($requiredcmids)) {
+                    $requiredactivitieserror = "No required activities configured for this course";
+                } else {
+                    $requiredcmidsmap = array_flip($requiredcmids);
+                }
+            } catch (Exception $e) {
+                $requiredactivitieserror = "Failed to load required activities: " . $e->getMessage();
+            }
+
+            // Everything below the per-member loop used to be recomputed for every
+            // single member: get_fast_modinfo($course, $uid) rebuilt the whole course
+            // structure once per person, and get_data() hit completion once per person
+            // per activity. On a 2,984-member group that took 12m44s, past the 120s
+            // Salesforce callout cap. The denominator does not depend on the user, and
+            // the per-user state lives in two tables, so both are resolved here in
+            // three queries total. Same policy, same numbers: compared against the
+            // previous implementation over 5,848 members in 5 courses — including
+            // courses with no required activities, COMPLETION_COMPLETE_FAIL rows and
+            // teacher overrides — with zero differences, timemodified included.
+            $countedcmids = [];
+            if (!empty($requiredcmidsmap) && $completioninfo && $completioninfo->is_enabled()) {
+                // No userid on purpose: the denominator is the set of required,
+                // completion-tracked activities of the course, identical for everyone.
+                $coursemodinfo = get_fast_modinfo($course);
+                foreach ($coursemodinfo->get_cms() as $cm) {
+                    if (!isset($requiredcmidsmap[$cm->id])) {
+                        continue;
+                    }
+                    if ($cm->completion == COMPLETION_TRACKING_NONE) {
+                        continue;
+                    }
+                    $countedcmids[] = (int)$cm->id;
+                }
+            }
+            $totalactivitiescourse = count($countedcmids);
+
+            // Per-member activity completion, one query for the whole group.
+            $completedbyuser = [];
+            $lastmodifiedbyuser = [];
+            if ($totalactivitiescourse > 0) {
+                list($ccmsql, $ccmparams) = $DB->get_in_or_equal(
+                    $countedcmids, SQL_PARAMS_NAMED, "ccm");
+                list($ccusql, $ccuparams) = $DB->get_in_or_equal(
+                    array_keys($usersbyid), SQL_PARAMS_NAMED, "ccu");
+                $ccrecords = $DB->get_records_sql(
+                    "SELECT id, userid, coursemoduleid, completionstate, timemodified
+                       FROM {course_modules_completion}
+                      WHERE coursemoduleid $ccmsql AND userid $ccusql",
+                    array_merge($ccmparams, $ccuparams)
+                );
+                foreach ($ccrecords as $ccr) {
+                    $ccuid = (int)$ccr->userid;
+                    $ccstate = (int)$ccr->completionstate;
+                    // Unchanged policy: COMPLETE and COMPLETE_PASS count toward the
+                    // numerator, COMPLETE_FAIL does not. Teacher overrides live in
+                    // this same table, so they keep being honoured.
+                    if ($ccstate === COMPLETION_COMPLETE || $ccstate === COMPLETION_COMPLETE_PASS) {
+                        $completedbyuser[$ccuid] = ($completedbyuser[$ccuid] ?? 0) + 1;
+                    }
+                    if (!empty($ccr->timemodified)
+                        && (int)$ccr->timemodified > ($lastmodifiedbyuser[$ccuid] ?? 0)) {
+                        $lastmodifiedbyuser[$ccuid] = (int)$ccr->timemodified;
+                    }
+                }
+            }
+
+            // Course-level completion, one query. Reads the same row and applies the
+            // same truth test as completion_info::is_course_complete().
+            $coursecompletebyuser = [];
+            if ($completioninfo && $completioninfo->is_enabled()) {
+                list($cmpusql, $cmpuparams) = $DB->get_in_or_equal(
+                    array_keys($usersbyid), SQL_PARAMS_NAMED, "cmpu");
+                $cmprecords = $DB->get_records_sql(
+                    "SELECT id, userid FROM {course_completions}
+                      WHERE course = :cmpcourseid AND userid $cmpusql
+                        AND timecompleted IS NOT NULL AND timecompleted > 0",
+                    array_merge(["cmpcourseid" => (int)$course->id], $cmpuparams)
+                );
+                foreach ($cmprecords as $cmpr) {
+                    $coursecompletebyuser[(int)$cmpr->userid] = true;
+                }
             }
 
             foreach ($usersbyid as $uid => $u) {
@@ -2591,25 +3395,17 @@ class local_myddleware_external extends external_api {
 
                 try {
                     if ($completioninfo && $completioninfo->is_enabled()) {
-                        $iscomplete = $completioninfo->is_course_complete($uid);
-                        $overallstatus = $iscomplete ? "Complete" : "Incomplete";
-                        $modinfo = get_fast_modinfo($course, $uid);
-                        foreach ($modinfo->get_cms() as $cm) {
-                            if ($cm->completion != COMPLETION_TRACKING_NONE) {
-                                $totalactivities++;
-                                $completiondata = $completioninfo->get_data($cm, false, $uid);
-                                if ($completiondata->completionstate == COMPLETION_COMPLETE ||
-                                    $completiondata->completionstate == COMPLETION_COMPLETE_PASS) {
-                                    $completedactivities++;
-                                }
-                                if (!empty($completiondata->timemodified) &&
-                                    $completiondata->timemodified > $completiontimemodified) {
-                                    $completiontimemodified = (int)$completiondata->timemodified;
-                                }
+                        $overallstatus = isset($coursecompletebyuser[$uid]) ? "Complete" : "Incomplete";
+                        if (!empty($requiredcmidsmap)) {
+                            $totalactivities = $totalactivitiescourse;
+                            $completedactivities = $completedbyuser[$uid] ?? 0;
+                            $completiontimemodified = $lastmodifiedbyuser[$uid] ?? 0;
+                            if ($totalactivities > 0) {
+                                $percentage = round(($completedactivities / $totalactivities) * 100, 2);
                             }
-                        }
-                        if ($totalactivities > 0) {
-                            $percentage = round(($completedactivities / $totalactivities) * 100, 2);
+                        } else {
+                            // No required activities (criteriatype=4) configured for this course.
+                            $completionerror = $requiredactivitieserror;
                         }
                     } else {
                         $completionerror = "Completion tracking not enabled";
@@ -2622,6 +3418,8 @@ class local_myddleware_external extends external_api {
                 foreach ($customfieldshortnames as $sn) {
                     $userfields[$sn] = $customfieldsbyuser[$uid][$sn] ?? null;
                 }
+
+                $utm = $utmbykey[$uid . "_" . (int)$course->id . "_" . (int)$groupid] ?? null;
 
                 $groupbase["members"][] = [
                     "userid" => $uid,
@@ -2650,6 +3448,11 @@ class local_myddleware_external extends external_api {
                     ],
                     "lastaccess" => (int)($u->lastaccess ?? 0),
                     "custom_fields" => $userfields,
+                    "campaign" => [
+                        "utm_source" => (string)($utm->utm_source ?? ""),
+                        "utm_medium" => (string)($utm->utm_medium ?? ""),
+                        "utm_campaign" => (string)($utm->utm_campaign ?? ""),
+                    ],
                 ];
             }
 
@@ -2716,6 +3519,12 @@ class local_myddleware_external extends external_api {
                                 "residencia" => new external_value(PARAM_RAW, "User residencia profile field", VALUE_OPTIONAL, null, NULL_ALLOWED),
                                 "genero" => new external_value(PARAM_RAW, "User genero profile field", VALUE_OPTIONAL, null, NULL_ALLOWED),
                                 "nacimiento" => new external_value(PARAM_RAW, "User nacimiento profile field", VALUE_OPTIONAL, null, NULL_ALLOWED),
+                                "telefono" => new external_value(PARAM_RAW, "User telefono profile field", VALUE_OPTIONAL, null, NULL_ALLOWED),
+                            ]),
+                            "campaign" => new external_single_structure([
+                                "utm_source" => new external_value(PARAM_RAW, "Campaign source (utm_source)", VALUE_OPTIONAL, ""),
+                                "utm_medium" => new external_value(PARAM_RAW, "Campaign medium (utm_medium)", VALUE_OPTIONAL, ""),
+                                "utm_campaign" => new external_value(PARAM_RAW, "Campaign name (utm_campaign)", VALUE_OPTIONAL, ""),
                             ]),
                         ])
                     ),
@@ -2723,6 +3532,140 @@ class local_myddleware_external extends external_api {
                 ]
             )
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Method: get_roc_groups_by_date
+    // Dedicated to rule 4.1 ROC. Returns groups modified after $timemodified
+    // (or a specific group by id) that have customfield 'roc' = 1 AND
+    // 'idaccioneducativaroc' non-empty. Each group includes all its customfields
+    // (shortname + valueraw) so the Myddleware connector can map them as fields.
+    //
+    // This is intentionally a separate function from get_groups_by_date so any
+    // existing rule using groups remains unaffected.
+    // -------------------------------------------------------------------------
+
+    public static function get_roc_groups_by_date_parameters() {
+        return new external_function_parameters(
+            [
+                'time_modified' => new external_value(
+                    PARAM_INT, get_string('param_timemodified', 'local_myddleware'), VALUE_DEFAULT, 0),
+                'id' => new external_value(PARAM_INT, get_string('param_id', 'local_myddleware'), VALUE_DEFAULT, 0),
+            ]
+        );
+    }
+
+    public static function get_roc_groups_by_date($timemodified, $id) {
+        global $DB, $CFG;
+        require_once($CFG->dirroot . "/group/externallib.php");
+
+        $params = self::validate_parameters(
+            self::get_roc_groups_by_date_parameters(),
+            ['time_modified' => $timemodified, 'id' => $id]
+        );
+        $context = context_system::instance();
+        self::validate_context($context);
+
+        // DB-level filter: only groups with roc=1 AND idaccioneducativaroc != ''.
+        // Filtering at DB avoids loading all groups into PHP.
+        $sql = "SELECT g.*
+                FROM {groups} g
+                WHERE " . (!empty($params['id'])
+                            ? "g.id = :id"
+                            : "g.timemodified > :timemodified") . "
+                  AND EXISTS (
+                      SELECT 1
+                      FROM {customfield_data} d
+                      JOIN {customfield_field} f ON f.id = d.fieldid
+                      JOIN {customfield_category} c ON c.id = f.categoryid
+                      WHERE d.instanceid = g.id
+                        AND c.component = 'core_group' AND c.area = 'group'
+                        AND f.shortname = 'roc'
+                        AND d.intvalue = 1
+                  )
+                  AND EXISTS (
+                      SELECT 1
+                      FROM {customfield_data} d2
+                      JOIN {customfield_field} f2 ON f2.id = d2.fieldid
+                      JOIN {customfield_category} c2 ON c2.id = f2.categoryid
+                      WHERE d2.instanceid = g.id
+                        AND c2.component = 'core_group' AND c2.area = 'group'
+                        AND f2.shortname = 'idaccioneducativaroc'
+                        AND COALESCE(d2.shortcharvalue, d2.value, '') <> ''
+                  )
+                ORDER BY g.timemodified ASC";
+        $queryparams = [
+            'id' => !empty($params['id']) ? $params['id'] : 0,
+            'timemodified' => !empty($params['time_modified']) ? $params['time_modified'] : 0,
+        ];
+        $selectedgroups = $DB->get_records_sql($sql, $queryparams);
+
+        $returnedgroups = [];
+        if (!empty($selectedgroups)) {
+            foreach ($selectedgroups as $value) {
+                $groupdetails = core_group_external::get_groups([$value->id]);
+                $groupdetails[0]['timemodified'] = $value->timemodified;
+                $groupdetails[0]['customfields'] = self::get_roc_group_customfields($value->id);
+                $returnedgroups[] = $groupdetails[0];
+            }
+        }
+        return $returnedgroups;
+    }
+
+    /**
+     * Helper for get_roc_groups_by_date. Returns all customfields of a group
+     * as an array of [shortname, name, type, value, valueraw].
+     */
+    private static function get_roc_group_customfields($groupid) {
+        global $DB;
+        $sql = "SELECT f.shortname, f.name, f.type,
+                       d.intvalue, d.shortcharvalue, d.value
+                FROM {customfield_field} f
+                JOIN {customfield_category} c ON c.id = f.categoryid
+                LEFT JOIN {customfield_data} d
+                       ON d.fieldid = f.id AND d.instanceid = :groupid
+                WHERE c.component = 'core_group' AND c.area = 'group'
+                ORDER BY f.sortorder";
+        $rows = $DB->get_records_sql($sql, ['groupid' => $groupid]);
+
+        $result = [];
+        foreach ($rows as $row) {
+            if ($row->type === 'checkbox') {
+                $raw = ($row->intvalue !== null) ? (string)$row->intvalue : '';
+            } else if (in_array($row->type, ['text', 'textarea', 'select'])) {
+                $raw = $row->shortcharvalue ?? ($row->value ?? '');
+            } else {
+                $raw = $row->value ?? '';
+            }
+            $result[] = [
+                'shortname' => $row->shortname,
+                'name' => $row->name,
+                'type' => $row->type,
+                'value' => (string)$raw,
+                'valueraw' => (string)$raw,
+            ];
+        }
+        return $result;
+    }
+
+    public static function get_roc_groups_by_date_returns() {
+        global $CFG;
+        require_once($CFG->dirroot . "/group/externallib.php");
+        $structure = core_group_external::get_groups_returns();
+        $structure->content->keys['timemodified'] = new external_value(
+            PARAM_INT, get_string('return_timemodified', 'local_myddleware'));
+        $structure->content->keys['customfields'] = new external_multiple_structure(
+            new external_single_structure([
+                'shortname' => new external_value(PARAM_TEXT, 'Custom field shortname'),
+                'name'      => new external_value(PARAM_TEXT, 'Custom field name'),
+                'type'      => new external_value(PARAM_TEXT, 'Custom field type'),
+                'value'     => new external_value(PARAM_RAW, 'Custom field formatted value'),
+                'valueraw'  => new external_value(PARAM_RAW, 'Custom field raw value'),
+            ]),
+            'Group custom fields',
+            VALUE_OPTIONAL
+        );
+        return $structure;
     }
 
     // =========================================================================

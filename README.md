@@ -77,6 +77,8 @@ On-demand pull functions added by JAA, documented in `docs/`:
 
 ### Changelog
 
+- **2.7.0**: merges the PrePost line (2.5.0) with the production ROC/UTM line (2.6.3). No new API surface beyond the union of both. First release in which `main` matches what actually runs in production.
+- **2.6.x** (shipped to production from a feature branch, never released from `main`): `get_roc_group_enrolments` and `get_roc_groups_by_date` for the ROC rules; `create_users` with the branded HTML credentials email; `telefono` and landing UTMs on `get_groups_with_users_progress` and `get_roc_group_enrolments`; `percentage_required_only`; `exclude_myddleware_origin`; `skip_completion` and `ws_limit` paging; batch group-completion computation.
 - **2.5.0**: `get_prepost_questionnaires`, `get_prepost_questions` and `get_prepost_responses_by_date` also read `mod_quiz` activities as pre/post surveys (new `modname` field on every row, quiz rows use negative ids). See the "Quiz activities" sections of each API doc.
 - **2.4.3**: `get_prepost_questions` now detects the `questionnaire_question.deleted` column type at runtime instead of assuming the int-timestamp schema, fixing an empty `questions` result on sites running mod_questionnaire releases that still use the legacy `CHAR(1)` `'y'`/`'n'` flag (e.g. the officially tagged `v4.4.0`). Adds informational `legacydeletedcolumn` and `noquestions` (with aggregate diagnostics) warnings.
 - **2.4.2**: see prior PRs.

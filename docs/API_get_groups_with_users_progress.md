@@ -100,7 +100,13 @@ JSON array of groups. The order matches the order of `groupids` in the request.
         "custom_fields": {
           "residencia": "{mlang en}Argentina{mlang}{mlang es}Argentina{mlang}{mlang pt_br}Argentina{mlang}",
           "genero": "{mlang en}Male{mlang}{mlang es}Masculino{mlang}{mlang pt_br}Masculino{mlang}",
-          "nacimiento": "1776135600"
+          "nacimiento": "1776135600",
+          "telefono": "1160181367"
+        },
+        "campaign": {
+          "utm_source": "paid",
+          "utm_medium": "domino",
+          "utm_campaign": "ig_vnz"
         }
       }
     ],
@@ -166,14 +172,28 @@ Only users with the **student** archetype role on the parent course are returned
 
 ### Completion object
 
+> **IMPORTANT — semantics changed in v2.4.1 (2026-05-26)**: `percentage`, `completed_activities` and `total_activities` now count **ONLY the activities required for course completion** (Moodle "Course completion" → activity criteria, `course_completion_criteria.criteriatype = 4`). Activities that have completion tracking but are NOT part of the course completion criteria are **excluded** from all three. Before v2.4.1 these counted all completion-tracked activities.
+
 | Field | Type | Description |
 |---|---|---|
-| `percentage` | float | 0–100 across activities with completion tracking enabled |
-| `completed_activities` | int | Activities the user has completed |
-| `total_activities` | int | Activities tracked for completion in the course |
-| `overall_status` | string | `Complete`, `Incomplete`, or `Unknown` |
-| `timemodified` | int | Latest activity completion timestamp |
-| `error` | string | Empty on success. `"Completion tracking not enabled"` if the course doesn't have completion. Other error messages for unexpected exceptions |
+| `percentage` | float | 0–100 across **required activities only** (course completion criteria, type=activity). `round((completed_required / total_required) * 100, 2)` |
+| `completed_activities` | int | Required activities the user has completed (state `COMPLETE` or `COMPLETE_PASS`) |
+| `total_activities` | int | Number of activities required for course completion (`criteriatype=4`) |
+| `overall_status` | string | `Complete`, `Incomplete`, or `Unknown`. Derived from `is_course_complete()` which evaluates ALL completion criteria (not only activity ones) — so it can be `Complete` while `percentage < 100`, or `Incomplete` while `percentage = 100` |
+| `timemodified` | int | Latest completion timestamp across the required activities |
+| `error` | string | See below |
+
+**`error` values for the completion object:**
+
+| Value | Meaning |
+|---|---|
+| `""` (empty) | Success — percentage reflects required-activity progress |
+| `"Completion tracking not enabled"` | The course does not have completion tracking turned on |
+| `"No required activities configured for this course"` | Completion IS enabled, but the course has no activity-type completion criteria (`criteriatype=4`). The course may use other criteria (grade, manual self-completion, enrolment duration) which are NOT activities. `percentage = 0` in this case |
+| `"Failed to load required activities: ..."` | Defensive — DB error fetching the criteria |
+| `"Exception: ..."` | Unexpected exception during completion calculation |
+
+**Why required-only**: this percentage is meant to answer "how close is the student to course completion as JAA defines it" — not "how much optional material did they touch". Optional/extra activities with completion tracking do not move the number.
 
 ### Custom fields object
 
@@ -182,10 +202,33 @@ Only users with the **student** archetype role on the parent course are returned
 | `residencia` | string \| null | User profile field "Residencia". May contain multi-language tags |
 | `genero` | string \| null | User profile field "Genero". May contain multi-language tags |
 | `nacimiento` | string \| null | User profile field "Nacimiento". Stored as Unix timestamp string in Moodle |
+| `telefono` | string \| null | User profile field "Telefono". Added in 2.6.2 for campaign follow-up |
 
 > **Note about multi-language tags**: consistent with the course-centric method, values are returned **as stored in Moodle** (not stripped). Strings like `{mlang en}Argentina{mlang}{mlang es}Argentina{mlang}{mlang pt_br}Argentina{mlang}` need to be parsed on the SF side. This is intentional — both `on-demand pull` endpoints share the same contract.
 >
 > (Note: the Myddleware-driven method `get_roc_group_enrolments` DOES strip to Spanish because it feeds a staging object. These are different contracts for different consumers.)
+
+### Campaign object
+
+Marketing attribution written by the course landing plugin (`local_course_landing_attr`). Added in 2.6.2.
+
+| Field | Type | Description |
+|---|---|---|
+| `utm_source` | string | Campaign source, e.g. `paid`. Empty string when the member has no attribution |
+| `utm_medium` | string | Campaign medium, e.g. `domino` |
+| `utm_campaign` | string | Campaign name, e.g. `ig_vnz` |
+
+**The object is always present.** When the member did not arrive through a landing page, the three keys come back as empty strings — never absent, never null. Consumers do not need to handle a missing object.
+
+Attribution rules, in order:
+
+1. **Rows with no UTM data at all are ignored.** The landing plugin records a row for every landing visit, including direct hits with no campaign parameters. Those rows do not count as attribution. A row with at least one non-empty UTM value is kept.
+2. **The earliest remaining row wins** (first-touch model). This is why rule 1 matters: without it, an early direct visit would mask a later campaign click.
+3. **The lookup key is user + course + group.** The same student in two different groups can therefore carry two different campaigns.
+
+These rules are deliberately identical to `get_roc_group_enrolments`, so both endpoints report the same attribution for the same member. If you change one, change the other.
+
+If the landing plugin is not installed, the query fails silently and all three keys come back empty — the endpoint never breaks over missing attribution.
 
 ## Error handling
 
@@ -199,8 +242,21 @@ The endpoint follows a **per-group error model**: if one group ID is invalid, th
 
 ## Performance considerations
 
-- Completion is computed per user per activity. For groups with many members in a course with many tracked activities, response time scales linearly. Recommended max: **~200 members per group call**. For larger groups, split.
+- Completion is computed **in batch per group**, not per member (since 2.6.3). The denominator — required, completion-tracked activities — is resolved once per course with `get_fast_modinfo($course)`; the per-member state comes from two queries against `course_modules_completion` and `course_completions`. Response time is therefore driven by member count only weakly.
+- **Measured on production, 2026-10-15**, before and after the change:
+
+  | Members | Before 2.6.3 | After |
+  |---|---|---|
+  | 6 | 1.0 s | 0.2 s |
+  | 175 | 0.2 s | 0.01 s |
+  | 1,037 | 3 m 07 s | 1.1 s |
+  | 1,646 | 7 m 15 s | 2.8 s |
+  | 2,984 | **12 m 44 s** | **3.2 s** |
+
+  Salesforce caps a callout at 120 s. Before the change, groups over roughly 450 members timed out; after it, a 2,984-member group answers in about 3 seconds, so **member-level pagination is not needed** and consumers require no change.
+- **The figures are unchanged.** The new implementation was compared against the previous one member by member over **5,848 members in 5 courses** — percentage, completed, total, overall status and timemodified — with zero differences. The sample included courses with no `criteriatype=4` criteria, `COMPLETION_COMPLETE_FAIL` rows and teacher overrides.
 - Custom profile fields are fetched in one batch query per group.
+- Campaign attribution is fetched in one batch query per group (measured at 6 ms for 519 members against a 349-row table indexed on `userid, courseid`).
 - `lastaccess` is LEFT JOIN so it never blocks.
 - Batching multiple groups in one request is fine as long as the combined member count stays reasonable.
 
@@ -257,3 +313,6 @@ All three are read-only. They coexist without overlap.
 ## Changelog
 
 - **2026-04-24** (plugin v2.3.3, version `2026042401`): added by JAA patch. Separate method from the course-centric one — no breaking change to existing consumers.
+- **2026-05-26** (plugin v2.4.1, version `2026052202`): **BREAKING semantics change**. `completion.percentage`, `completed_activities` and `total_activities` now count ONLY activities required for course completion (`course_completion_criteria.criteriatype = 4`), not all completion-tracked activities. New error value `"No required activities configured for this course"`. Salesforce consumers that read `percentage` must be aware the number now reflects required-activity progress. Field names unchanged (no payload schema break).
+- **2026-10-06** (plugin v2.6.2, version `2026100600`): **additive only, no breaking change**. Added `custom_fields.telefono` and the new `campaign` object (`utm_source`, `utm_medium`, `utm_campaign`). No existing field was removed or renamed, so consumers on the previous contract keep working untouched. The UTM semantics match `get_roc_group_enrolments` so both endpoints agree on the same member. Deployed to production the same day; verified on group 17285 (519 members), which returned the expected `paid / domino / ig_vnz` for the sampled user and attribution for 282 of 519 members.
+- **2026-10-15** (plugin v2.6.3, version `2026101500`): **performance only, no contract change**. Completion is now computed in batch per group instead of once per member. No field was added, removed or renamed, and the figures are identical — verified member by member over 5,848 members in 5 courses, zero differences. A 2,984-member group went from 12 m 44 s to 3.2 s, which removes the Salesforce callout timeout on large groups. Consumers need no change and can drop any extended timeout they added as a workaround.

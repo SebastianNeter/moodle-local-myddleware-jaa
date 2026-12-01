@@ -24,9 +24,9 @@
  */
 defined('MOODLE_INTERNAL') || die();
 
-$plugin->version  = 2026112800;
+$plugin->version  = 2026120100;
 $plugin->requires = 2010112401;
 $plugin->cron     = 0;
-$plugin->release = '2.5.0';
+$plugin->release = '2.7.0';
 $plugin->maturity = MATURITY_STABLE;
 $plugin->component = 'local_myddleware';
