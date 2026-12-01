@@ -18,21 +18,13 @@ namespace local_myddleware;
 
 defined('MOODLE_INTERNAL') || die();
 
-global $CFG;
-
-require_once($CFG->dirroot . '/local/myddleware/externallib.php');
-
 /**
  * Tests for the PrePost platform read-only web services:
  * get_prepost_courses, get_prepost_questionnaires, get_prepost_questions,
  * get_prepost_responses_by_date, get_prepost_group_members.
  *
- * NOT EXECUTED in this environment (no Moodle/PHPUnit test harness available
- * here — only `php -l` syntax checks were run). Schema assumptions for
- * mod_questionnaire (questionnaire_question.position, questionnaire_quest_choice
- * columns, questionnaire.timemodified, questionnaire_response and its
- * per-type answer tables) must be verified against a real mod_questionnaire
- * install before this suite is trusted. The role-archetype assertions
+ * Passing on Moodle 4.5 + mod_questionnaire MOODLE_404_STABLE + PostgreSQL 16
+ * (2026-11-28). Before that the suite had never run, only `php -l`. The role-archetype assertions
  * (student vs editingteacher) rely on Moodle's default site roles keeping
  * their default archetype, which is standard but technically
  * site-configurable.
@@ -40,8 +32,16 @@ require_once($CFG->dirroot . '/local/myddleware/externallib.php');
  * @package    local_myddleware
  * @copyright  2026 JAA
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
+ * @runTestsInSeparateProcesses Moodle 4.2+ requires it for any test that loads lib/externallib.php.
  */
 final class prepost_external_test extends \advanced_testcase {
+
+    protected function setUp(): void {
+        global $CFG;
+        // Loaded per test, inside its own process: Moodle 4.2+ only allows lib/externallib.php there.
+        require_once($CFG->dirroot . '/local/myddleware/externallib.php');
+        parent::setUp();
+    }
 
     /**
      * Creates a course inside a category named "Argentina" with one group
@@ -909,5 +909,185 @@ final class prepost_external_test extends \advanced_testcase {
         $this->assertEmpty($result['groups']);
         $this->assertNotEmpty($result['warnings']);
         $this->assertEquals('groupnotfound', $result['warnings'][0]['warningcode']);
+    }
+
+    /**
+     * A quiz with one multichoice (one_of_four: "One" is right) and one
+     * true/false question (true is right), in that slot order.
+     *
+     * @return array [\stdClass $quiz, \stdClass $cm, \stdClass $mc, \stdClass $tf]
+     */
+    private function create_prepost_quiz(\stdClass $course): array {
+        global $CFG;
+        require_once($CFG->dirroot . '/mod/quiz/locallib.php');
+
+        $generator = $this->getDataGenerator();
+        $quiz = $generator->get_plugin_generator('mod_quiz')->create_instance(
+            ['course' => $course->id, 'questionsperpage' => 0, 'grade' => 100, 'sumgrades' => 2, 'name' => 'Cierre']);
+        $questiongenerator = $generator->get_plugin_generator('core_question');
+        $category = $questiongenerator->create_question_category();
+        $mc = $questiongenerator->create_question('multichoice', 'one_of_four', ['category' => $category->id]);
+        $tf = $questiongenerator->create_question('truefalse', null, ['category' => $category->id]);
+        quiz_add_quiz_question($mc->id, $quiz);
+        quiz_add_quiz_question($tf->id, $quiz);
+        $cm = get_coursemodule_from_instance('quiz', $quiz->id, $course->id, false, MUST_EXIST);
+        return [$quiz, $cm, $mc, $tf];
+    }
+
+    public function test_get_prepost_questionnaires_lists_quizzes_with_their_module(): void {
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $this->skip_unless_questionnaire_installed();
+
+        [$course] = $this->create_prepost_fixture();
+        $this->getDataGenerator()->create_module('questionnaire', ['course' => $course->id, 'name' => 'Inicio']);
+        $this->create_prepost_quiz($course);
+
+        $result = \local_myddleware_external::get_prepost_questionnaires([$course->id], 0);
+        $result = \external_api::clean_returnvalue(
+            \local_myddleware_external::get_prepost_questionnaires_returns(), $result);
+
+        $modnames = array_column($result['questionnaires'], 'modname', 'name');
+        $this->assertEquals(['Inicio' => 'questionnaire', 'Cierre' => 'quiz'], $modnames);
+    }
+
+    public function test_get_prepost_questions_reads_quiz_questions_with_negated_ids_and_correct_answers(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $this->skip_unless_questionnaire_installed();
+
+        [$course] = $this->create_prepost_fixture();
+        [, $cm, $mc, $tf] = $this->create_prepost_quiz($course);
+
+        $result = \local_myddleware_external::get_prepost_questions([$cm->id]);
+        $result = \external_api::clean_returnvalue(
+            \local_myddleware_external::get_prepost_questions_returns(), $result);
+
+        $this->assertEmpty($result['warnings']);
+        $this->assertCount(2, $result['questions']);
+        [$first, $second] = $result['questions'];
+
+        $mcentry = (int)$DB->get_field('question_versions', 'questionbankentryid', ['questionid' => $mc->id]);
+        $this->assertEquals(-$mcentry, $first['id']);
+        $this->assertEquals((int)$cm->id, $first['questionnaireid']);
+        $this->assertEquals(0, $first['position']);
+        $this->assertEquals('Radio Buttons', $first['typename']);
+        $this->assertCount(4, $first['choices']);
+        foreach ($first['choices'] as $choice) {
+            $this->assertLessThan(0, $choice['id']);
+            $this->assertNull($choice['value']);
+        }
+        $correct = array_column(array_filter($first['choices'], fn($c) => $c['correct']), 'content');
+        $this->assertEquals(['One'], array_map('strip_tags', $correct));
+
+        $this->assertEquals(1, $second['position']);
+        $this->assertCount(2, $second['choices']);
+        $this->assertEquals([true, false], array_column($second['choices'], 'correct'));
+    }
+
+    public function test_get_prepost_responses_by_date_counts_only_the_first_finished_quiz_attempt(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $this->skip_unless_questionnaire_installed();
+
+        [$course] = $this->create_prepost_fixture();
+        [$quiz, $cm, $mc, $tf] = $this->create_prepost_quiz($course);
+        $quizgenerator = $this->getDataGenerator()->get_plugin_generator('mod_quiz');
+
+        $student = $this->getDataGenerator()->create_user();
+        $this->getDataGenerator()->enrol_user($student->id, $course->id, 'student');
+        $teacher = $this->getDataGenerator()->create_user();
+        $this->getDataGenerator()->enrol_user($teacher->id, $course->id, 'editingteacher');
+
+        // First attempt: "Two" (wrong) and true. The retry, all right, must not count.
+        // Attempts are made as the user taking them; as admin they would be previews.
+        $this->setUser($student);
+        $first = $quizgenerator->create_attempt($quiz->id, $student->id);
+        $quizgenerator->submit_responses($first->id, [1 => 'Two', 2 => 'True'], false, true);
+        $retry = $quizgenerator->create_attempt($quiz->id, $student->id);
+        $quizgenerator->submit_responses($retry->id, [1 => 'One', 2 => 'True'], false, true);
+        $this->setUser($teacher);
+        $teacherattempt = $quizgenerator->create_attempt($quiz->id, $teacher->id);
+        $quizgenerator->submit_responses($teacherattempt->id, [1 => 'One', 2 => 'True'], false, true);
+        $this->setAdminUser();
+
+        $result = \local_myddleware_external::get_prepost_responses_by_date([$cm->id]);
+        $result = \external_api::clean_returnvalue(
+            \local_myddleware_external::get_prepost_responses_by_date_returns(), $result);
+
+        $this->assertCount(1, $result['responses']);
+        $response = $result['responses'][0];
+        $this->assertEquals(-(int)$first->id, $response['responseid']);
+        $this->assertEquals((int)$cm->id, $response['cmid']);
+        $this->assertEquals((int)$student->id, $response['userid']);
+        $this->assertTrue($response['complete']);
+
+        $mcentry = (int)$DB->get_field('question_versions', 'questionbankentryid', ['questionid' => $mc->id]);
+        $tfentry = (int)$DB->get_field('question_versions', 'questionbankentryid', ['questionid' => $tf->id]);
+        $two = (int)$DB->get_field_select('question_answers', 'id',
+            'question = :q AND ' . $DB->sql_like('answer', ':a'), ['q' => $mc->id, 'a' => '%Two%']);
+        $true = (int)$DB->get_field('question_truefalse', 'trueanswer', ['question' => $tf->id]);
+        $chosen = array_map(fn($a) => [$a['question_id'], $a['choice_id']], $response['answers']);
+        $this->assertEqualsCanonicalizing([[-$mcentry, -$two], [-$tfentry, -$true]], $chosen);
+    }
+
+    public function test_get_prepost_responses_by_date_skips_quiz_cmids_mixed_with_questionnaires(): void {
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $this->skip_unless_questionnaire_installed();
+
+        [$course] = $this->create_prepost_fixture();
+        $questionnaire = $this->getDataGenerator()->create_module('questionnaire', ['course' => $course->id]);
+        $questionnairecm = get_coursemodule_from_instance('questionnaire', $questionnaire->id, $course->id);
+        [, $quizcm] = $this->create_prepost_quiz($course);
+
+        $result = \local_myddleware_external::get_prepost_responses_by_date([$questionnairecm->id, $quizcm->id]);
+        $result = \external_api::clean_returnvalue(
+            \local_myddleware_external::get_prepost_responses_by_date_returns(), $result);
+
+        $this->assertEquals(['mixedmodules'], array_column($result['warnings'], 'warningcode'));
+    }
+
+    public function test_get_prepost_responses_by_date_maps_an_attempt_on_an_older_question_version(): void {
+        global $DB;
+
+        $this->resetAfterTest();
+        $this->setAdminUser();
+        $this->skip_unless_questionnaire_installed();
+
+        [$course] = $this->create_prepost_fixture();
+        [$quiz, $cm, $mc] = $this->create_prepost_quiz($course);
+        $student = $this->getDataGenerator()->create_user();
+        $this->getDataGenerator()->enrol_user($student->id, $course->id, 'student');
+
+        $this->setUser($student);
+        $quizgenerator = $this->getDataGenerator()->get_plugin_generator('mod_quiz');
+        $attempt = $quizgenerator->create_attempt($quiz->id, $student->id);
+        $quizgenerator->submit_responses($attempt->id, [1 => 'Two', 2 => 'True'], false, true);
+        $this->setAdminUser();
+
+        // Editing the question makes a new version, with new answer ids; the quiz now shows it.
+        $newversion = $this->getDataGenerator()->get_plugin_generator('core_question')
+            ->update_question($mc, null, ['name' => 'Edited']);
+        $this->assertNotEquals($mc->id, $newversion->id);
+
+        $questions = \external_api::clean_returnvalue(
+            \local_myddleware_external::get_prepost_questions_returns(),
+            \local_myddleware_external::get_prepost_questions([$cm->id]));
+        $responses = \external_api::clean_returnvalue(
+            \local_myddleware_external::get_prepost_responses_by_date_returns(),
+            \local_myddleware_external::get_prepost_responses_by_date([$cm->id]));
+
+        $two = (int)$DB->get_field_select('question_answers', 'id',
+            'question = :q AND ' . $DB->sql_like('answer', ':a'), ['q' => $newversion->id, 'a' => '%Two%']);
+        $mcquestion = $questions['questions'][0];
+        $this->assertContains(-$two, array_column($mcquestion['choices'], 'id'));
+        $answer = array_values(array_filter($responses['responses'][0]['answers'],
+            fn($a) => $a['question_id'] === $mcquestion['id']));
+        $this->assertEquals([-$two], array_column($answer, 'choice_id'));
     }
 }

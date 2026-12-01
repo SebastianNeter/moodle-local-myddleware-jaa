@@ -85,3 +85,12 @@ GET .../server.php?wstoken=<TOKEN>&wsfunction=local_myddleware_get_prepost_quest
 - **Modern (from mod_questionnaire upgrade savepoint `2025041400.02`, i.e. branches tracking Moodle `MOODLE_500_STABLE`+)**: `INT`, nullable. `NULL` (or, tolerated defensively here, `0`) means active; any positive value is a deletion timestamp.
 
 `get_prepost_questions` detects the real column type at runtime (`$DB->get_columns('questionnaire_question')['deleted']`) and queries the correct comparison automatically — integrators do not need to do anything, but the `legacydeletedcolumn` warning is a signal worth logging: it means the campus's `mod_questionnaire` install predates the char→int migration and should eventually be upgraded.
+
+## Quiz activities (since 2.5.0)
+
+A quiz cmid is accepted wherever a questionnaire cmid is. Only `multichoice` and `truefalse` questions are returned (`description` and random slots are skipped silently, any other type with an `unsupportedqtype` warning).
+
+- **Ids are negative**: question `id` = −(question bank entry id), choice `id` = −(answer id). They live in the same caller tables as questionnaire ids and must never collide with them.
+- The question is the version the quiz shows now (Moodle 4.0+ versioning), and its id is the bank ENTRY, so editing a question does not change it.
+- `typename` is `Radio Buttons` (single answer, true/false) or `Check Boxes` (multiple answers); `typeid` is `0`.
+- Every choice has `value: null` (on purpose: a numeric value would read as a scale) and `correct`: whether the answer gives credit (`fraction > 0`). `correct` is absent on questionnaire choices.

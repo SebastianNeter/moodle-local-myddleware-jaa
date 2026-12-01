@@ -63,3 +63,7 @@ GET .../server.php?wstoken=<TOKEN>&wsfunction=local_myddleware_get_prepost_quest
 - `moduleunavailable`: `mod_questionnaire` is not installed on this site. `questionnaires` is empty; the whole call short-circuits before touching any course.
 - `coursenotfound` warning per invalid course ID; other course IDs in the same call still work.
 - `instancenotfound` warning if a course module points at a missing `questionnaire` row (data integrity issue); skipped, not fatal.
+
+## Quiz activities (since 2.5.0)
+
+`mod_quiz` instances are listed too, in the same array and with the same `position` rule, so a course whose cierre is a quiz still gets a pre and a post. Each row carries `modname`: `questionnaire` or `quiz`. For a quiz, `opendate`/`closedate` are `timeopen`/`timeclose` and `timemodified` is the quiz's own.

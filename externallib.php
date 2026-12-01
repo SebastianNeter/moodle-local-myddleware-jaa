@@ -3104,11 +3104,51 @@ class local_myddleware_external extends external_api {
                     "cmid" => (int)$cm->id,
                     "instanceid" => (int)$cm->instance,
                     "courseid" => (int)$courseid,
+                    "modname" => "questionnaire",
                     "name" => $cm->name,
                     "section" => $sectionnum,
                     "position" => $position,
                     "opendate" => (int)($questionnaire->opendate ?? 0),
                     "closedate" => (int)($questionnaire->closedate ?? 0),
+                    "visible" => (int)$cm->visible,
+                    "timemodified" => $itemtimemodified,
+                ];
+            }
+
+            // Some courses close with a mod_quiz activity instead of a
+            // questionnaire (e.g. the "AyF" courses). Listed with the same
+            // ordering key so the caller derives pre/post across both kinds.
+            foreach ($modinfo->get_instances_of("quiz") as $cm) {
+                $quiz = $DB->get_record("quiz", ["id" => $cm->instance],
+                    "id, timeopen, timeclose, timemodified", IGNORE_MISSING);
+                if (!$quiz) {
+                    $warnings[] = [
+                        "item" => "quiz", "itemid" => $cm->id,
+                        "warningcode" => "instancenotfound", "message" => "Quiz instance not found",
+                    ];
+                    continue;
+                }
+
+                $itemtimemodified = (int)($quiz->timemodified ?? 0);
+                if (!empty($params["time_modified"]) && $itemtimemodified <= $params["time_modified"]) {
+                    continue;
+                }
+
+                $sectionnum = (int)$cm->sectionnum;
+                $sectioncms = array_values($modinfo->sections[$sectionnum] ?? []);
+                $indexinsection = array_search($cm->id, $sectioncms, true);
+                $position = $sectionnum * 1000 + ($indexinsection === false ? 0 : $indexinsection);
+
+                $questionnaires[] = [
+                    "cmid" => (int)$cm->id,
+                    "instanceid" => (int)$cm->instance,
+                    "courseid" => (int)$courseid,
+                    "modname" => "quiz",
+                    "name" => $cm->name,
+                    "section" => $sectionnum,
+                    "position" => $position,
+                    "opendate" => (int)($quiz->timeopen ?? 0),
+                    "closedate" => (int)($quiz->timeclose ?? 0),
                     "visible" => (int)$cm->visible,
                     "timemodified" => $itemtimemodified,
                 ];
@@ -3127,8 +3167,9 @@ class local_myddleware_external extends external_api {
             "questionnaires" => new external_multiple_structure(
                 new external_single_structure([
                     "cmid" => new external_value(PARAM_INT, "Course module ID; the id to pass to get_prepost_questions"),
-                    "instanceid" => new external_value(PARAM_INT, "mod_questionnaire instance ID"),
+                    "instanceid" => new external_value(PARAM_INT, "mod_questionnaire or mod_quiz instance ID"),
                     "courseid" => new external_value(PARAM_INT, "Moodle course ID"),
+                    "modname" => new external_value(PARAM_ALPHA, "Activity module: questionnaire or quiz"),
                     "name" => new external_value(PARAM_TEXT, "Questionnaire activity name"),
                     "section" => new external_value(PARAM_INT, "Course section number"),
                     "position" => new external_value(
@@ -3215,6 +3256,13 @@ class local_myddleware_external extends external_api {
             // wrong questionnaire's questions.
             $cm = get_coursemodule_from_id('questionnaire', $cmid, 0, false, IGNORE_MISSING);
             if (!$cm) {
+                $quizcm = get_coursemodule_from_id('quiz', $cmid, 0, false, IGNORE_MISSING);
+                if ($quizcm) {
+                    [$quizquestions, $quizwarnings] = self::prepost_quiz_questions($quizcm);
+                    $questions = array_merge($questions, $quizquestions);
+                    $warnings = array_merge($warnings, $quizwarnings);
+                    continue;
+                }
                 $warnings[] = [
                     "item" => "questionnaire", "itemid" => $cmid,
                     "warningcode" => "cmnotfound", "message" => "Course module not found",
@@ -3387,6 +3435,318 @@ class local_myddleware_external extends external_api {
     }
 
     /**
+     * The questions of one quiz, keyed by question bank entry id (Moodle
+     * 4.0+; the question id itself before that), in slot order. Each entry
+     * carries the version the quiz shows NOW: an attempt made on an older
+     * version is mapped onto it, so question and choice ids stay stable
+     * across edits. Random slots have no fixed question and are left out.
+     *
+     * @param \stdClass $cm Quiz course module.
+     * @return array [array $byentry entryid => question_definition, array $slotbyentry entryid => slot, array $warnings]
+     */
+    private static function prepost_quiz_structure($cm) {
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/question/engine/lib.php');
+
+        $slots = [];
+        if (class_exists('\\mod_quiz\\question\\bank\\qbank_helper')) {
+            $structure = \mod_quiz\question\bank\qbank_helper::get_question_structure(
+                $cm->instance, \context_module::instance($cm->id));
+            foreach ($structure as $slot) {
+                if (empty($slot->questionid) || ($slot->qtype ?? '') === 'random') {
+                    continue;
+                }
+                $slots[] = [(int)$slot->slot, (int)$slot->questionid,
+                    (int)($slot->questionbankentryid ?? $slot->questionid)];
+            }
+        } else {
+            // Moodle < 4.0: quiz_slots points at the question directly.
+            foreach ($DB->get_records('quiz_slots', ['quizid' => $cm->instance], 'slot', 'id, slot, questionid') as $slot) {
+                $slots[] = [(int)$slot->slot, (int)$slot->questionid, (int)$slot->questionid];
+            }
+        }
+
+        $byentry = [];
+        $slotbyentry = [];
+        $warnings = [];
+        foreach ($slots as [$slotnumber, $questionid, $entryid]) {
+            try {
+                $question = \question_bank::load_question($questionid);
+            } catch (\Throwable $e) {
+                $warnings[] = [
+                    "item" => "question", "itemid" => $questionid,
+                    "warningcode" => "questionnotfound", "message" => "Quiz question could not be loaded",
+                ];
+                continue;
+            }
+            $qtype = $question->get_type_name();
+            if ($qtype === 'description' || $qtype === 'random') {
+                continue;
+            }
+            if (!in_array($qtype, ['multichoice', 'truefalse'], true)) {
+                $warnings[] = [
+                    "item" => "question", "itemid" => $questionid,
+                    "warningcode" => "unsupportedqtype",
+                    "message" => "Quiz question type '$qtype' is not supported; only multichoice and truefalse",
+                ];
+                continue;
+            }
+            $byentry[$entryid] = $question;
+            $slotbyentry[$entryid] = $slotnumber;
+        }
+        return [$byentry, $slotbyentry, $warnings];
+    }
+
+    /**
+     * The answers of a quiz question as [answerid => [text, correct]], in a
+     * stable order (by answer id, the order Moodle created them in).
+     *
+     * @param \question_definition $question
+     * @return array
+     */
+    private static function prepost_quiz_answers($question) {
+        if ($question->get_type_name() === 'truefalse') {
+            return [
+                (int)$question->trueanswerid => [get_string('true', 'qtype_truefalse'), (bool)$question->rightanswer],
+                (int)$question->falseanswerid => [get_string('false', 'qtype_truefalse'), !$question->rightanswer],
+            ];
+        }
+        $answers = [];
+        foreach ($question->answers as $answerid => $answer) {
+            $answers[(int)$answerid] = [$answer->answer, ((float)$answer->fraction) > 0];
+        }
+        ksort($answers);
+        return $answers;
+    }
+
+    /**
+     * get_prepost_questions for one quiz. Ids are NEGATED (question = -bank
+     * entry id, choice = -answer id) so they can never collide with
+     * mod_questionnaire's ids, which the caller stores in the same tables.
+     *
+     * @param \stdClass $cm Quiz course module.
+     * @return array [array $questions, array $warnings]
+     */
+    private static function prepost_quiz_questions($cm) {
+        [$byentry, $slotbyentry, $warnings] = self::prepost_quiz_structure($cm);
+
+        $questions = [];
+        foreach ($byentry as $entryid => $question) {
+            $multiple = $question->get_type_name() === 'multichoice'
+                && $question instanceof \qtype_multichoice_multi_question;
+            $choices = [];
+            $ordinal = 1;
+            foreach (self::prepost_quiz_answers($question) as $answerid => [$text, $correct]) {
+                $choices[] = [
+                    "id" => -$answerid,
+                    "content" => $text,
+                    // Null on purpose: a numeric value would read as a scale.
+                    "value" => null,
+                    "position" => $ordinal++,
+                    "correct" => $correct,
+                ];
+            }
+            $questions[] = [
+                "questionnaireid" => (int)$cm->id,
+                "id" => -$entryid,
+                "position" => $slotbyentry[$entryid] - 1,
+                "typeid" => 0,
+                "typename" => $multiple ? "Check Boxes" : "Radio Buttons",
+                "name" => (string)$question->name,
+                "content" => $question->questiontext,
+                "required" => true,
+                "choices" => $choices,
+            ];
+        }
+        return [$questions, $warnings];
+    }
+
+    /**
+     * get_prepost_responses_by_date for quizzes: one response per student
+     * and quiz, their FIRST finished attempt (a retry never replaces it),
+     * paged by timefinish like questionnaire responses are by submitted.
+     * Ids are negated like in prepost_quiz_questions.
+     *
+     * @param \stdClass[] $cms Quiz course modules.
+     * @param int $since Only attempts finished strictly after this timestamp.
+     * @param int $limit
+     * @param int $offset
+     * @param array $warnings Warnings gathered so far.
+     * @return array The get_prepost_responses_by_date result.
+     */
+    private static function prepost_quiz_responses(array $cms, $since, $limit, $offset, array $warnings) {
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/question/engine/lib.php');
+
+        $cmbyquiz = [];
+        foreach ($cms as $cm) {
+            $cmbyquiz[(int)$cm->instance] = $cm;
+        }
+
+        [$quizsql, $sqlparams] = $DB->get_in_or_equal(array_keys($cmbyquiz), SQL_PARAMS_NAMED, 'qz');
+        $where = "qa.quiz $quizsql AND qa.state = :finished AND qa.preview = 0 AND qa.timefinish > :since
+                  AND qa.attempt = (SELECT MIN(firstattempt.attempt) FROM {quiz_attempts} firstattempt
+                                     WHERE firstattempt.quiz = qa.quiz AND firstattempt.userid = qa.userid
+                                       AND firstattempt.state = :finished2 AND firstattempt.preview = 0)";
+        $sqlparams += ['finished' => 'finished', 'finished2' => 'finished', 'since' => $since];
+
+        $total = $DB->count_records_sql("SELECT COUNT(1) FROM {quiz_attempts} qa WHERE $where", $sqlparams);
+        $rawattempts = $DB->get_records_sql(
+            "SELECT qa.id, qa.quiz, qa.userid, qa.uniqueid, qa.timefinish
+               FROM {quiz_attempts} qa
+              WHERE $where
+           ORDER BY qa.timefinish ASC, qa.id ASC", $sqlparams, $offset, $limit);
+        $rawread = count($rawattempts);
+        $nextoffset = $offset + $rawread;
+
+        $empty = ["total" => $total, "returned" => 0, "next_offset" => $nextoffset, "read" => $rawread,
+            "responses" => [], "warnings" => $warnings];
+        if (empty($rawattempts)) {
+            return $empty;
+        }
+
+        $courseidsraw = [];
+        $useridsraw = [];
+        foreach ($rawattempts as $a) {
+            $courseidsraw[(int)$cmbyquiz[$a->quiz]->course] = true;
+            $useridsraw[(int)$a->userid] = true;
+        }
+        $studentsbycourse = self::resolve_student_course_users(array_keys($courseidsraw), array_keys($useridsraw));
+
+        $attempts = [];
+        foreach ($rawattempts as $a) {
+            if (isset($studentsbycourse[(int)$cmbyquiz[$a->quiz]->course][(int)$a->userid])) {
+                $attempts[] = $a;
+            }
+        }
+        if (empty($attempts)) {
+            return $empty;
+        }
+
+        $useridskeyed = [];
+        $courseidskeyed = [];
+        foreach ($attempts as $a) {
+            $useridskeyed[(int)$a->userid] = true;
+            $courseidskeyed[(int)$cmbyquiz[$a->quiz]->course] = true;
+        }
+        $userids = array_keys($useridskeyed);
+        [$useridsql, $useridparams] = $DB->get_in_or_equal($userids, SQL_PARAMS_NAMED, "uid");
+        $users = $DB->get_records_select(
+            "user", "id $useridsql AND deleted = 0", $useridparams, "", "id, username, email");
+        $groupidsbycourseuser = self::resolve_course_group_ids(array_keys($courseidskeyed), $userids);
+
+        // The version each quiz shows now, and the bank entry of every
+        // question version (Moodle 4.0+), to map older attempts onto it.
+        $structures = [];
+        foreach ($cmbyquiz as $quizid => $cm) {
+            [$structures[$quizid]] = self::prepost_quiz_structure($cm);
+        }
+        $hasversions = $DB->get_manager()->table_exists('question_versions');
+        $entrybyquestion = [];
+
+        $result = [];
+        foreach ($attempts as $a) {
+            $cm = $cmbyquiz[$a->quiz];
+            $current = $structures[$a->quiz];
+            $quba = \question_engine::load_questions_usage_by_activity($a->uniqueid);
+            $answers = [];
+            foreach ($quba->get_slots() as $slot) {
+                $qa = $quba->get_question_attempt($slot);
+                $question = $qa->get_question();
+                // Cached: every attempt of a quiz shares a handful of versions.
+                $entryid = $entrybyquestion[$question->id] ??= $hasversions
+                    ? (int)($DB->get_field('question_versions', 'questionbankentryid',
+                        ['questionid' => $question->id]) ?: $question->id)
+                    : (int)$question->id;
+                if (!isset($current[$entryid])) {
+                    continue;
+                }
+                foreach (self::prepost_quiz_chosen_answers($qa, $question, $current[$entryid]) as $answerid) {
+                    $answers[] = [
+                        "question_id" => -$entryid, "choice_id" => -$answerid,
+                        "value" => null, "text" => null, "rank" => null,
+                    ];
+                }
+            }
+
+            $userid = (int)$a->userid;
+            $user = $users[$userid] ?? null;
+            $courseid = (int)$cm->course;
+            $result[] = [
+                "responseid" => -(int)$a->id,
+                "cmid" => (int)$cm->id,
+                "questionnaireid" => (int)$a->quiz,
+                "userid" => $userid,
+                "username" => $user->username ?? "",
+                "email" => $user->email ?? "",
+                "anonymous" => false,
+                "submitted" => (int)$a->timefinish,
+                "complete" => true,
+                "courserole" => "student",
+                "groupids" => $groupidsbycourseuser[$courseid][$userid] ?? [],
+                "answers" => $answers,
+            ];
+        }
+
+        return ["total" => $total, "returned" => count($result), "next_offset" => $nextoffset,
+            "read" => $rawread, "responses" => $result, "warnings" => $warnings];
+    }
+
+    /**
+     * The answer ids a student chose on one question attempt, expressed in
+     * the answers of the CURRENT version of the question: an older version
+     * is mapped by the answer's position (versions copy answers in order),
+     * true/false by meaning.
+     *
+     * @param \question_attempt $qa
+     * @param \question_definition $attempted The version the student saw.
+     * @param \question_definition $current The version the quiz shows now.
+     * @return int[]
+     */
+    private static function prepost_quiz_chosen_answers($qa, $attempted, $current) {
+        $data = $qa->get_last_qt_data();
+        $type = $attempted->get_type_name();
+        if ($type !== $current->get_type_name()) {
+            return [];
+        }
+
+        if ($type === 'truefalse') {
+            if (!isset($data['answer']) || $data['answer'] === '') {
+                return [];
+            }
+            return [(int)($data['answer'] ? $current->trueanswerid : $current->falseanswerid)];
+        }
+
+        if ($type !== 'multichoice') {
+            return [];
+        }
+        $order = $attempted->get_order($qa);
+        $chosen = [];
+        if ($attempted instanceof \qtype_multichoice_multi_question) {
+            foreach ($order as $index => $answerid) {
+                if (!empty($data['choice' . $index])) {
+                    $chosen[] = (int)$answerid;
+                }
+            }
+        } else if (isset($data['answer']) && $data['answer'] !== '' && (int)$data['answer'] >= 0) {
+            if (isset($order[(int)$data['answer']])) {
+                $chosen[] = (int)$order[(int)$data['answer']];
+            }
+        }
+
+        $attemptedids = array_keys(self::prepost_quiz_answers($attempted));
+        $currentids = array_keys(self::prepost_quiz_answers($current));
+        $mapped = [];
+        foreach ($chosen as $answerid) {
+            $index = array_search($answerid, $attemptedids, true);
+            if ($index !== false && isset($currentids[$index])) {
+                $mapped[] = $currentids[$index];
+            }
+        }
+        return $mapped;
+    }
+
+    /**
      * Returns description of method result value.
      * @return external_description.
      */
@@ -3409,6 +3769,8 @@ class local_myddleware_external extends external_api {
                             "value" => new external_value(
                                 PARAM_RAW, "Choice value, may be empty", VALUE_OPTIONAL, null, NULL_ALLOWED),
                             "position" => new external_value(PARAM_INT, "Ordinal position among the question choices (1-based)"),
+                            "correct" => new external_value(
+                                PARAM_BOOL, "Quiz only: the answer gives credit (fraction > 0)", VALUE_OPTIONAL),
                         ])
                     ),
                 ])
@@ -3727,10 +4089,15 @@ class local_myddleware_external extends external_api {
 
         $warnings = [];
         $instancemap = []; // instanceid => ['cmid' => int, 'courseid' => int, 'anonymous' => bool].
+        $quizcms = [];
         foreach ($params["questionnaireids"] as $cmid) {
             // Validate the cmid actually belongs to a questionnaire module,
             // same rationale as get_prepost_questions.
             $cm = get_coursemodule_from_id('questionnaire', $cmid, 0, false, IGNORE_MISSING);
+            if (!$cm && ($quizcm = get_coursemodule_from_id('quiz', $cmid, 0, false, IGNORE_MISSING))) {
+                $quizcms[] = $quizcm;
+                continue;
+            }
             if (!$cm) {
                 $warnings[] = [
                     "item" => "questionnaire", "itemid" => $cmid,
@@ -3753,6 +4120,22 @@ class local_myddleware_external extends external_api {
                 "courseid" => (int)$cm->course,
                 "anonymous" => ($questionnaire->respondenttype === 'anonymous'),
             ];
+        }
+
+        // Quiz attempts page on their own ordering, so a call pages EITHER
+        // questionnaires OR quizzes (PrePost asks one cmid at a time).
+        if (!empty($quizcms)) {
+            if (empty($instancemap)) {
+                return self::prepost_quiz_responses(
+                    $quizcms, (int)$params["time_modified"], $limit, $offset, $warnings);
+            }
+            foreach ($quizcms as $quizcm) {
+                $warnings[] = [
+                    "item" => "quiz", "itemid" => (int)$quizcm->id,
+                    "warningcode" => "mixedmodules",
+                    "message" => "Quiz cmids must be requested apart from questionnaire cmids; skipped",
+                ];
+            }
         }
 
         if (empty($instancemap)) {
